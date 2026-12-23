@@ -1,0 +1,4 @@
+# Topping D90 III Discrete: QEMU passthrough (usb) and the PEQ control interface (hidraw).
+# Vendor-wide (152a = Thesycon USB stack) so the DFU-mode product ID used during a firmware flash is covered too.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="152a", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="152a", TAG+="uaccess"
