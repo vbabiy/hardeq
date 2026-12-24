@@ -49,7 +49,100 @@ fn prefs_path() -> PathBuf { home(".config/topping-peq/gui.json") }
 fn history_path() -> PathBuf { home(".config/topping-peq/history.json") }
 fn presets_dir() -> PathBuf { home(".config/topping-peq/presets") }
 fn curves_dir() -> PathBuf { home(".local/share/topping-peq/curves") }
+/// Curve names (CSV stems) in curves/<folder>, sorted, with "(none)" first.
+fn curve_list(folder: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(curves_dir().join(folder)).into_iter().flatten().flatten().filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().to_string()).filter(|_| e.path().extension().is_some_and(|x| x == "csv"))).collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.insert(0, NONE.into());
+    names
+}
+
+fn curve_dd(names: &[String]) -> gtk::DropDown {
+    let dd = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    dd.set_factory(Some(&short_factory(30)));
+    dd.set_list_factory(Some(&short_factory(80)));
+    dd.set_enable_search(true); // type to filter the 467 headphones
+    dd.set_search_match_mode(gtk::StringFilterMatchMode::Substring); // "99" must find "Meze 99"
+    dd.set_expression(Some(gtk::PropertyExpression::new(gtk::StringObject::static_type(), None::<gtk::Expression>, "string")));
+    dd
+}
+
+fn dd_text(dd: &gtk::DropDown) -> String {
+    dd.selected_item().and_then(|o| o.downcast::<gtk::StringObject>().ok()).map(|o| o.string().to_string()).unwrap_or_else(|| NONE.into())
+}
+
+/// A preset's headphones, from its "# Headphones: ..." line (None: for any headphones).
+fn preset_headphones(text: &str) -> Option<String> {
+    text.lines().find_map(|l| l.strip_prefix("# Headphones:")).map(|h| h.trim().to_string()).filter(|h| !h.is_empty())
+}
+
+/// Above this the D90's PEQ doesn't apply: Topping Tune 1.16 shows "PEQ does not support the current sampling rate" for rate > 192000.
+const PEQ_MAX_HZ: u32 = 192_000;
+
+/// The rate in a `pactl list short sinks` line: "... s32le 2ch 352800Hz RUNNING".
+fn sink_rate(line: &str) -> Option<u32> {
+    line.split_whitespace().find_map(|w| w.strip_suffix("Hz")?.parse().ok())
+}
+
+/// Replace the first "<number> kHz" in a status line with `hz`.
+fn live_rate(status: &str, hz: u32) -> String {
+    let Some(end) = status.find(" kHz") else { return status.to_string() };
+    let start = status[..end].rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |i| i + 1);
+    format!("{}{}{}", &status[..start], g(hz as f64 / 1000.0), &status[end..])
+}
+
+/// One AutoEQ result: name, path under results/ (URL-encoded), who measured it.
+#[derive(Clone)]
+struct AutoEq { name: String, path: String, by: String }
+
+/// Lines of AutoEQ's results/INDEX.md: "- [Name](./Kazi/in-ear/Name%20enc) by Kazi on rig".
+fn parse_autoeq_index(md: &str) -> Vec<AutoEq> {
+    md.lines()
+        .filter_map(|l| {
+            let l = l.strip_prefix("- [")?;
+            let (name, rest) = l.split_once("](./")?;
+            let (path, by) = rest.rsplit_once(") by ")?;
+            Some(AutoEq { name: name.into(), path: path.into(), by: by.trim().into() })
+        })
+        .collect()
+}
+
+const AUTOEQ_RAW: &str = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/";
+
+/// curl a URL into a file, off the UI thread; Err carries curl's message.
+async fn fetch(url: String, to: PathBuf) -> Result<(), String> {
+    if let Some(d) = to.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let tmp = to.with_extension("part");
+    let argv = ["curl", "-sfL", "--max-time", "60", "-o", tmp.to_str().unwrap_or_default(), &url];
+    let proc = gtk::gio::Subprocess::newv(&argv.map(std::ffi::OsStr::new), gtk::gio::SubprocessFlags::STDERR_PIPE).map_err(|e| e.to_string())?;
+    proc.wait_future().await.map_err(|e| e.to_string())?;
+    if !proc.is_successful() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("download failed (curl exit {})", proc.exit_status()));
+    }
+    std::fs::rename(&tmp, &to).map_err(|e| e.to_string())
+}
+
 fn tunings_dir() -> PathBuf { PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../tunings")) }
+
+/// Copy the repo's tunings into the presets folder once, so every preset is the user's own (deletable).
+/// shortcut: runs once per presets folder, so a tuning added to the repo later isn't copied; copy it by hand or add a per-file list.
+fn seed_presets() {
+    let marker = presets_dir().join(".tunings-copied");
+    if marker.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(presets_dir());
+    for e in std::fs::read_dir(tunings_dir()).into_iter().flatten().flatten() {
+        let to = presets_dir().join(e.file_name());
+        if e.path().extension().is_some_and(|x| x == "txt") && !to.exists() {
+            let _ = std::fs::copy(e.path(), to);
+        }
+    }
+    let _ = std::fs::write(marker, "");
+}
 
 fn write_file(p: &PathBuf, text: &str) {
     if let Some(d) = p.parent() {
@@ -84,6 +177,9 @@ struct State {
     hover: Option<usize>,
     focus: Option<&'static str>,
     legend_rows: Vec<(&'static str, f64, f64)>,
+    status: String,      // last status line from the DAC link
+    rate: Option<u32>,   // the DAC's rate as PipeWire runs it now (live; the DAC's own report is read rarely)
+    hidden: Vec<String>, // legend lines switched off by clicking their key (kept in gui.json)
     curves: [Option<Curve>; 2], // headphones, target
     curve_names: [String; 2],
     max_boost: f64,
@@ -97,12 +193,15 @@ struct State {
     layer: Option<(String, gtk::gdk::Texture)>, // the cached static part of the graph
     fps: (u32, Instant, f64), // repaints counted this second, when it started, last second's rate
     preview: Option<(f64, Vec<Band>, bool)>, // EQ to restore when an Auto-fit preview ends
+    dacs: Vec<dac::Found>,                // connected Topping DACs, as listed in the DAC menu
+    model: Option<&'static dac::Model>,  // the chosen DAC's model; None = nothing to write to
     shown: Vec<f64>, // spectrum as displayed: eases toward the newest data every frame, so motion is smooth at any data rate
 }
 
 struct Ui {
     win: adw::ApplicationWindow,
-    title: adw::WindowTitle,
+    title: gtk::Label, // status line under the headphones
+    rate_warn: gtk::Label, // shown when the DAC plays faster than its PEQ handles
     graph: gpu::Canvas,
     meter: gtk::DrawingArea,
     meter_text: gtk::Label,
@@ -118,6 +217,9 @@ struct Ui {
     presets_btn: gtk::MenuButton,
     fit_btn: gtk::Button,
     fit_report: gtk::Label,
+    dac_dd: gtk::DropDown,
+    hp_dd: gtk::DropDown,
+    preset_all: gtk::CheckButton,
 }
 
 struct App {
@@ -125,7 +227,7 @@ struct App {
     ui: Ui,
     quiet: Cell<bool>, // set while the code itself updates widgets, so their signals don't count as edits
     spec: Arc<Mutex<spectrum::Spec>>,
-    link: mpsc::Sender<dac::Target>,
+    link: mpsc::Sender<dac::Msg>,
 }
 
 type A = Rc<App>;
@@ -161,7 +263,7 @@ impl App {
             if auto {
                 s.preamp = (-(s.max_boost * 2.0).ceil() / 2.0).clamp(-30.0, 0.0); // loudest point of the curve at 0 dB
             }
-            let label = format!("Preamp {}{:.1} dB{}", if s.preamp >= 0.0 { "+" } else { "" }, s.preamp, if auto { " · auto" } else { "" });
+            let label = format!("{}{:.1} dB", if s.preamp > 0.0 { "+" } else { "" }, s.preamp);
             (s.preamp, s.bands.clone(), label, s.restoring)
         };
         self.quiet.set(true);
@@ -170,11 +272,29 @@ impl App {
         }
         self.quiet.set(false);
         self.ui.pre.set_sensitive(!auto);
-        self.ui.pre_btn.set_label(&label);
+        if let Some(b) = self.ui.pre_btn.child() {
+            // stacked: tag on top (AUTO in accent, or PREAMP dimmed), value below
+            if let (Some(tag), Some(val)) = (b.first_child().and_then(|w| w.downcast::<gtk::Label>().ok()), b.last_child().and_then(|w| w.downcast::<gtk::Label>().ok())) {
+                tag.set_text(if auto { "AUTO" } else { "PREAMP" });
+                tag.set_css_classes(if auto { &["pre-tag", "accent"] } else { &["pre-tag", "dim-label"] });
+                val.set_text(&label);
+                // spread the tag's letters so it spans exactly the value's width (CSS letter-spacing can't fit a width)
+                let (t, w) = (tag.text().to_string(), |l: &gtk::Label, t: &str| l.create_pango_layout(Some(t)).pixel_size().0);
+                let gaps = t.chars().count().saturating_sub(1).max(1) as i32;
+                // capped: a short tag spread wide over a long number reads as loose letters
+                let sp = (((w(&val, &label) - w(&tag, &t)).max(0) * gtk::pango::SCALE) / gaps).min(2 * gtk::pango::SCALE);
+                let attrs = gtk::pango::AttrList::new();
+                attrs.insert(gtk::pango::AttrInt::new_letter_spacing(sp));
+                tag.set_attributes(Some(&attrs));
+            }
+        }
+        self.ui.pre_btn.set_tooltip_text(Some(&format!("Preamp {label}{}: overall volume before the EQ", if auto { " (auto: keeps boosts from clipping)" } else { "" })));
         self.ui.explain.set_text(&eq::explain(preamp, &bands, bypass));
         self.refresh();
         self.ui.graph.queue_draw();
-        let _ = self.link.send(dac::targets(preamp, &bands, bypass));
+        if let Some(m) = self.s.borrow().model {
+            let _ = self.link.send(dac::Msg::Set(dac::targets(m, preamp, &bands, bypass)));
+        }
         if save {
             write_file(&save_path(), &eq::dump(preamp, &bands));
             if !restoring {
@@ -316,14 +436,22 @@ impl App {
             v.sort();
             v
         };
-        let files: Vec<(PathBuf, bool)> = txts(presets_dir()).into_iter().map(|p| (p, true)).chain(txts(tunings_dir()).into_iter().map(|p| (p, false))).collect();
+        let hp = self.s.borrow().curve_names[0].clone();
+        let all = self.ui.preset_all.is_active();
+        // shown: presets for these headphones (a tag may be a prefix: "AFUL MagicOne" fits "AFUL MagicOne (Kazi)") and untagged ones
+        let files: Vec<(PathBuf, Option<String>)> = txts(presets_dir()).into_iter()
+            .map(|p| { let tag = std::fs::read_to_string(&p).ok().as_deref().and_then(preset_headphones); (p, tag) })
+            .filter(|(_, tag)| all || tag.as_ref().is_none_or(|t| hp.starts_with(t.as_str())))
+            .collect();
         if files.is_empty() {
-            list.append(&gtk::Label::builder().label("No presets yet: name the current EQ above and Save").css_classes(["dim-label"]).margin_top(8).margin_bottom(8).build());
+            let msg = if hp == NONE { "No presets yet: name the current EQ above and Save" } else { "No presets for these headphones yet: name the current EQ above and Save" };
+            list.append(&gtk::Label::builder().label(msg).css_classes(["dim-label"]).wrap(true).margin_top(8).margin_bottom(8).build());
         }
-        for (path, mine) in files {
+        for (path, tag) in files {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
             let row = gtk::Box::builder().spacing(6).margin_start(6).margin_end(6).margin_top(2).margin_bottom(2).build();
-            let lbl = gtk::Label::builder().label(format!("{stem}{}", if mine { "" } else { "  (tuning)" })).xalign(0.0).build();
+            let other = tag.as_ref().filter(|t| !hp.starts_with(t.as_str())).map(|t| format!("  <span alpha=\"55%\">{}</span>", glib::markup_escape_text(t))).unwrap_or_default();
+            let lbl = gtk::Label::builder().label(format!("{}{other}", glib::markup_escape_text(&stem))).use_markup(true).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
             let load = gtk::Button::builder().child(&lbl).hexpand(true).css_classes(["flat"]).build();
             let (app, p, st) = (self.clone(), path.clone(), stem.clone());
             load.connect_clicked(move |_| app.load_preset(&p, &st));
@@ -341,7 +469,7 @@ impl App {
             load.add_controller(hover);
             load.set_tooltip_text(Some("hover to preview · click to load"));
             row.append(&load);
-            if mine {
+            {
                 let rm = gtk::Button::builder().icon_name("user-trash-symbolic").css_classes(["flat"]).tooltip_text(format!("Delete {stem}")).build();
                 let app = self.clone();
                 rm.connect_clicked(move |_| {
@@ -371,6 +499,71 @@ impl App {
                 self.ui.presets_btn.popdown();
                 self.changed(true);
             }
+        }
+    }
+
+    /// Rescan for DACs; rebuild the DAC menu when the set changed, keeping the chosen one if it's still there.
+    fn scan_dacs(self: &A) {
+        let found = dac::scan();
+        if found == self.s.borrow().dacs {
+            return;
+        }
+        let keep = { let s = self.s.borrow(); s.dacs.get(self.ui.dac_dd.selected() as usize).map(|d| d.path.clone()) };
+        let pick = found.iter().position(|d| Some(&d.path) == keep.as_ref()).or_else(|| found.iter().position(|d| d.model.is_some())).unwrap_or(0);
+        let names: Vec<String> = if found.is_empty() {
+            vec!["No DAC found".into()]
+        } else {
+            found.iter().map(|d| if d.model.is_some() { d.name.clone() } else { format!("{} (not supported yet)", d.name) }).collect()
+        };
+        let show = found.len() > 1 || found.iter().any(|d| d.model.is_none());
+        self.s.borrow_mut().dacs = found;
+        self.quiet.set(true);
+        self.ui.dac_dd.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
+        self.ui.dac_dd.set_selected(pick as u32);
+        self.ui.dac_dd.set_visible(show);
+        self.quiet.set(false);
+        self.use_dac();
+    }
+
+    /// Warn when PipeWire runs the DAC above PEQ_MAX_HZ: the DAC may then play without the EQ.
+    /// shortcut: runs pactl on the UI thread every 2 s (a few ms); move to an async subprocess if it ever stutters.
+    fn check_rate(&self) {
+        let rate = std::process::Command::new("pactl").args(["list", "short", "sinks"]).output().ok().and_then(|o| {
+            String::from_utf8_lossy(&o.stdout).lines().find(|l| l.contains("Topping") && l.contains("RUNNING")).and_then(sink_rate)
+        });
+        if rate != self.s.borrow().rate {
+            self.s.borrow_mut().rate = rate;
+            self.show_status();
+        }
+        match rate.filter(|r| *r > PEQ_MAX_HZ) {
+            Some(r) => {
+                self.ui.rate_warn.set_text(&format!("⚠ playing at {} kHz: PEQ is off above {} kHz", g(r as f64 / 1000.0), PEQ_MAX_HZ / 1000));
+                self.ui.rate_warn.set_tooltip_text(Some("The D90's PEQ only works up to 192 kHz (Topping Tune says the same). Cap the DAC's rate in WirePlumber to keep the EQ."));
+                self.ui.rate_warn.set_visible(true);
+            }
+            None => self.ui.rate_warn.set_visible(false),
+        }
+    }
+
+    /// The link's status line, with its rate swapped for PipeWire's live one.
+    fn show_status(&self) {
+        let s = self.s.borrow();
+        self.ui.title.set_text(&match s.rate {
+            Some(r) => live_rate(&s.status, r),
+            None => s.status.clone(),
+        });
+    }
+
+    /// Talk to the DAC chosen in the menu (only a supported model is written to).
+    fn use_dac(self: &A) {
+        let chosen = self.s.borrow().dacs.get(self.ui.dac_dd.selected() as usize).cloned();
+        let model = chosen.as_ref().and_then(|d| d.model);
+        self.s.borrow_mut().model = model;
+        let _ = self.link.send(dac::Msg::Use(model.and(chosen.as_ref().map(|d| d.path.clone()))));
+        match (&chosen, model) {
+            (None, _) => self.ui.title.set_text("no Topping DAC found: plugged in, and not passed to a VM?"),
+            (Some(d), None) => self.ui.title.set_text(&format!("{} isn't supported yet: nothing is sent to it", d.name)),
+            _ => self.changed(false),
         }
     }
 
@@ -475,7 +668,11 @@ impl App {
     // ---------- drawing ----------
     /// Stroke a curve; the one whose legend entry is hovered gets a glow and a thicker line.
     fn curve(&self, pen: &gpu::Pen, p: &gtk::gsk::Path, c: Rgb, a: f64, width: f64, name: &str, dash: &[f32]) {
-        if self.s.borrow().focus == Some(name) {
+        let s = self.s.borrow();
+        if s.hidden.iter().any(|n| n == name) {
+            return;
+        }
+        if s.focus == Some(name) {
             pen.stroke(p, width + 8.0, c, 0.3, dash);
             pen.stroke(p, width + 1.5, c, 1.0, dash);
         } else {
@@ -527,7 +724,7 @@ impl App {
                     })
                     .collect();
                 drop(spec);
-                for p in &pts {
+                for p in pts.iter().filter(|_| !self.s.borrow().hidden.iter().any(|n| n == "Music, after EQ")) {
                     pen.gradient_bar(p.0, ys(p.2), 2.0, h, h * 0.25, h, AFTER, 0.38, 0.03); // bars, not a filled path: pure GPU work
                 }
                 self.curve(pen, &gpu::path(pts.iter().map(|p| (p.0, ys(p.2))), false), (0.7, 0.8, 1.0), 0.6, 1.5, "Music, after EQ", &[]);
@@ -538,7 +735,7 @@ impl App {
             playing
         };
         // everything that changes only with an edit or a hover is drawn once into a GPU texture and reused
-        let key = format!("{w}x{h} {playing} {:?} {:?} {:?} {:?}", { let s = self.s.borrow(); (s.sel, s.focus, s.hover, s.grab.map(|g| g.0)) }, self.s.borrow().curve_names, bypass, self.ui.graph.scale_factor());
+        let key = format!("{w}x{h} {playing} {:?} {:?} {:?} {:?}", { let s = self.s.borrow(); (s.sel, s.focus, s.hover, s.grab.map(|g| g.0)) }, self.s.borrow().curve_names, bypass, self.ui.graph.scale_factor()) + &self.s.borrow().hidden.join(",");
         let cached = self.s.borrow().layer.as_ref().filter(|l| l.0 == key).map(|l| l.1.clone());
         let tex = cached.or_else(|| {
             let scale = pen.widget().scale_factor() as f32;
@@ -622,6 +819,8 @@ impl App {
         let mut rows = vec![];
         for (name, c, _, wd) in &items {
             rows.push((*name, lx, lx + wd));
+            let off = s.hidden.iter().any(|n| n == name);
+            let c = &if off { (0.4, 0.4, 0.43) } else { *c };
             if focus == Some(name) {
                 pen.rect(lx, 3.0, wd - 8.0, LEGEND_H - 6.0, WHITE, 0.12);
             }
@@ -631,11 +830,15 @@ impl App {
             } else {
                 pen.rect(lx + 6.0, ly - 5.0, 22.0, 4.0, *c, 1.0);
             }
-            pen.text(lx + 34.0, ly, name, 12.0, WHITE, if focus == Some(name) { 1.0 } else { 0.75 });
+            pen.text(lx + 34.0, ly, name, 12.0, WHITE, if off { 0.35 } else if focus == Some(name) { 1.0 } else { 0.75 });
+            if off {
+                pen.rect(lx + 34.0, ly - 4.0, wd - 52.0, 1.0, WHITE, 0.35); // struck through: hidden
+            }
             lx += wd;
         }
         if let Some(help) = items.iter().find(|i| Some(i.0) == focus).map(|i| i.2) {
-            pen.text(10.0, ly, help, 12.0, (1.0, 0.85, 0.5), 1.0);
+            let hidden = s.hidden.iter().any(|n| Some(n.as_str()) == focus);
+            pen.text(10.0, ly, &format!("{help} · click to {}", if hidden { "show" } else { "hide" }), 12.0, (1.0, 0.85, 0.5), 1.0);
         }
         // readout next to the dot being dragged or hovered
         if let Some(i) = s.grab.map(|g| g.0).or(s.hover) {
@@ -814,26 +1017,31 @@ fn load_history() -> (Vec<Entry>, usize) {
 }
 
 fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<String>) {
+    seed_presets();
     let css = gtk::CssProvider::new();
     let mut rules: String = BAND_RGB.iter().enumerate().map(|(i, (r, g, b))| format!(".band{i} {{ color: rgb({:.0},{:.0},{:.0}); font-weight: bold; }}\n", r * 255., g * 255., b * 255.)).collect();
     rules += ".compare-card { background: #2b2b31; border-radius: 12px; border: 1px solid alpha(white, 0.08); box-shadow: 0 8px 28px alpha(black, 0.55); }\n\
               .strip { border-radius: 10px; padding: 6px 2px; background: alpha(white, 0.03); }\n\
               .strip.off > *:not(:first-child) { opacity: 0.35; }\n\
+              .pre-tag { font-size: 7.5pt; font-weight: 800; margin-bottom: 1px; }\n\
+              .pre-val { font-size: 8pt; font-weight: 600; opacity: 0.75; }\n\
               .strip.off > box:first-child > button:first-child { filter: grayscale(1); opacity: 0.5; }\n\
               .strip.selected { background: alpha(white, 0.10); box-shadow: inset 0 0 0 2px alpha(white, 0.35); }";
     css.load_from_string(&rules);
     gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
     let win = adw::ApplicationWindow::builder().application(gapp).title("Topping D90 PEQ").default_width(1400).default_height(1000).build();
-    let title = adw::WindowTitle::new("Topping D90 PEQ", "not connected yet");
-    let head = adw::HeaderBar::builder().title_widget(&title).build();
+    // centre: your headphones, with the DAC's status under them
+    let title = gtk::Label::builder().label("connecting…").css_classes(["caption", "dim-label"]).ellipsize(gtk::pango::EllipsizeMode::End).build();
+    let centre = gtk::Box::builder().orientation(gtk::Orientation::Vertical).valign(gtk::Align::Center).build();
+    let head = adw::HeaderBar::builder().title_widget(&centre).build();
 
     // header, left: EQ switch, reset, preamp pill, stereo meter
     let eq_on = gtk::Switch::builder().active(true).valign(gtk::Align::Center).tooltip_text("A/B: turn the EQ off to compare (preamp kept, so loudness stays fair)").build();
     let byp = gtk::Box::builder().spacing(8).margin_start(4).margin_end(6).build();
     byp.append(&gtk::Label::new(Some("EQ")));
     byp.append(&eq_on);
-    let flat = gtk::Button::builder().icon_name("edit-undo-symbolic").css_classes(["flat"]).tooltip_text("Reset all: every band back to its default (Bell, 0 dB, Q 1.41), Auto preamp on").build();
+    let flat = gtk::Button::builder().label("Start from flat").css_classes(["flat"]).tooltip_text("Every band back to its default (Bell, 0 dB, Q 1.41), Auto preamp on").build();
     let auto = gtk::CheckButton::builder().label("Auto preamp").active(true).tooltip_text("Lower the volume by the biggest boost so nothing clips").build();
     let pre = gtk::SpinButton::with_range(-30.0, 0.0, 0.5);
     pre.set_value(preamp);
@@ -843,10 +1051,16 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     pre_row.append(&pre);
     pre_box.append(&auto);
     pre_box.append(&pre_row);
-    let pre_btn = gtk::MenuButton::builder().popover(&gtk::Popover::builder().child(&pre_box).build()).css_classes(["pill"]).tooltip_text("Overall volume before the EQ").build();
+    let pre_btn = gtk::MenuButton::builder().popover(&gtk::Popover::builder().child(&pre_box).build()).css_classes(["flat"]).build();
+    let pre_stack = gtk::Box::builder().orientation(gtk::Orientation::Vertical).valign(gtk::Align::Center).build();
+    pre_stack.append(&gtk::Label::builder().css_classes(["pre-tag"]).build());
+    pre_stack.append(&gtk::Label::builder().css_classes(["pre-val"]).build());
+    pre_btn.set_child(Some(&pre_stack));
+    pre_btn.set_always_show_arrow(true);
     let meter = gtk::DrawingArea::builder().content_width(140).content_height(26).valign(gtk::Align::Center).build();
     let meter_text = gtk::Label::builder().xalign(0.0).css_classes(["caption", "dim-label"]).build();
-    for wd in [byp.upcast_ref::<gtk::Widget>(), flat.upcast_ref(), pre_btn.upcast_ref(), meter.upcast_ref(), meter_text.upcast_ref()] {
+    meter_text.add_css_class("error");
+    for wd in [byp.upcast_ref::<gtk::Widget>(), pre_btn.upcast_ref(), meter.upcast_ref(), meter_text.upcast_ref()] {
         head.pack_start(wd);
     }
 
@@ -859,6 +1073,9 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     save_row.append(&save);
     let pbox = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).margin_top(8).margin_bottom(8).margin_start(8).margin_end(8).width_request(340).build();
     pbox.append(&save_row);
+    let preset_all = gtk::CheckButton::builder().label("Show presets for all headphones").build();
+    pbox.append(&preset_all);
+    pbox.append(&flat);
     pbox.append(&gtk::ScrolledWindow::builder().child(&preset_list).propagate_natural_height(true).max_content_height(420).build());
     let presets_pop = gtk::Popover::builder().child(&pbox).build();
     let presets_btn = gtk::MenuButton::builder().label("Presets").popover(&presets_pop).tooltip_text("Save or load EQs").build();
@@ -866,30 +1083,59 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     let hbox = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).margin_top(8).margin_bottom(8).margin_start(8).margin_end(8).width_request(420).build();
     hbox.append(&gtk::Label::builder().label("Click a change to go back to it · Ctrl+Z undo · Ctrl+Shift+Z redo").css_classes(["dim-label", "caption"]).build());
     hbox.append(&gtk::ScrolledWindow::builder().child(&hist_list).propagate_natural_height(true).max_content_height(480).build());
-    head.pack_end(&gtk::MenuButton::builder().label("History").popover(&gtk::Popover::builder().child(&hbox).build()).tooltip_text("Every change, newest first").build());
+    head.pack_end(&gtk::MenuButton::builder().icon_name("document-open-recent-symbolic").popover(&gtk::Popover::builder().child(&hbox).build()).tooltip_text("Every change, newest first").build());
     head.pack_end(&presets_btn);
     let cmp_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     cmp_box.append(&gtk::Label::new(Some("Compare")));
     cmp_box.append(&gtk::Image::from_icon_name("pan-down-symbolic"));
-    let expand = gtk::ToggleButton::builder().child(&cmp_box).css_classes(["flat"]).tooltip_text("Pick your headphones and a target curve to show on the graph").build();
+    let expand = gtk::ToggleButton::builder().child(&cmp_box).css_classes(["flat"]).tooltip_text("Show a target curve on the graph and auto-fit your headphones to it").build();
     head.pack_end(&expand);
+    // your headphones: the measurement on the graph, what Auto-fit corrects, and which presets are shown
+    let prefs: serde_json::Value = std::fs::read_to_string(prefs_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let hp_names = curve_list("headphones");
+    let hp_dd = curve_dd(&hp_names);
+    hp_dd.set_tooltip_text(Some("Your headphones (type to search)"));
+    if let Some(i) = prefs.get("src").and_then(|v| v.as_str()).and_then(|p| hp_names.iter().position(|n| n == p)) {
+        hp_dd.set_selected(i as u32);
+    }
+    let find = gtk::SearchEntry::builder().placeholder_text("Search AutoEQ (about 8,800 headphones)").build();
+    let found_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+    let find_status = gtk::Label::builder().css_classes(["dim-label", "caption"]).wrap(true).xalign(0.0).label("Measurements from AutoEQ (github.com/jaakkopasanen/AutoEq), the same data Topping Tune uses").build();
+    let import = gtk::Button::builder().label("Import CSV…").tooltip_text("A frequency,dB measurement, e.g. a squig.link export").build();
+    let fbox = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).margin_top(8).margin_bottom(8).margin_start(8).margin_end(8).width_request(420).build();
+    fbox.append(&find);
+    fbox.append(&gtk::ScrolledWindow::builder().child(&found_list).propagate_natural_height(true).max_content_height(420).build());
+    fbox.append(&find_status);
+    fbox.append(&import);
+    let add_pop = gtk::Popover::builder().child(&fbox).build();
+    let add_hp = gtk::MenuButton::builder().icon_name("list-add-symbolic").popover(&add_pop).css_classes(["flat"]).tooltip_text("Add headphones: search AutoEQ or import a CSV").build();
+    let hp_box = gtk::Box::builder().spacing(2).build();
+    hp_box.append(&gtk::Image::from_icon_name("audio-headphones-symbolic"));
+    hp_box.append(&hp_dd);
+    hp_box.append(&add_hp);
+    hp_box.set_halign(gtk::Align::Center);
+    centre.append(&hp_box);
+    // status row: DAC status, then the rate warning beside it (a third line doesn't fit the header)
+    let rate_warn = gtk::Label::builder().css_classes(["caption", "error"]).visible(false).build();
+    let status_row = gtk::Box::builder().spacing(8).halign(gtk::Align::Center).build();
+    status_row.append(&title);
+    status_row.append(&rate_warn);
+    centre.append(&status_row);
+    // which DAC to talk to; only supported models can be written to
+    let dac_dd = gtk::DropDown::from_strings(&["No DAC found"]);
+    dac_dd.set_tooltip_text(Some("DAC to control. Supported: Topping D90 III Discrete (other Topping models later)"));
+    dac_dd.add_css_class("flat");
+    dac_dd.set_visible(false); // shown only when there's a choice
+    head.pack_end(&dac_dd);
 
     // graph + floating Compare card (not a popover: a searchable DropDown inside a popover gets no typing)
     let graph = gpu::Canvas::new();
     let card = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).width_request(360).css_classes(["compare-card"]).halign(gtk::Align::End).valign(gtk::Align::Start).margin_top(LEGEND_H as i32 + 8).margin_end(16).build();
     card.append(&gtk::Label::builder().label("COMPARE CURVES").xalign(0.0).css_classes(["caption-heading", "dim-label"]).margin_top(12).margin_start(14).margin_end(14).build());
-    let prefs: serde_json::Value = std::fs::read_to_string(prefs_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let mut dds = vec![];
-    for (key, folder, label) in [("src", "headphones", "Headphones"), ("tgt", "targets", "Target")] {
-        let mut names: Vec<String> = std::fs::read_dir(curves_dir().join(folder)).into_iter().flatten().flatten().filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().to_string()).filter(|_| e.path().extension().is_some_and(|x| x == "csv"))).collect();
-        names.sort_by_key(|n| n.to_lowercase());
-        names.insert(0, NONE.into());
-        let dd = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
-        dd.set_factory(Some(&short_factory(30)));
-        dd.set_list_factory(Some(&short_factory(80)));
-        dd.set_enable_search(true); // type to filter the 467 headphones
-        dd.set_search_match_mode(gtk::StringFilterMatchMode::Substring); // "99" must find "Meze 99"
-        dd.set_expression(Some(gtk::PropertyExpression::new(gtk::StringObject::static_type(), None::<gtk::Expression>, "string")));
+    let mut dds = vec![(hp_dd.clone(), "src", "headphones")];
+    for (key, folder, label) in [("tgt", "targets", "Target")] {
+        let names = curve_list(folder);
+        let dd = curve_dd(&names);
         if let Some(i) = prefs.get(key).and_then(|v| v.as_str()).and_then(|p| names.iter().position(|n| n == p)) {
             dd.set_selected(i as u32);
         }
@@ -897,7 +1143,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
         field.append(&gtk::Label::builder().label(label).xalign(0.0).css_classes(["caption", "dim-label"]).build());
         field.append(&dd);
         card.append(&field);
-        dds.push((dd, key, folder, names));
+        dds.push((dd, key, folder));
     }
     let fit_btn = gtk::Button::builder().label("Auto-fit").css_classes(["suggested-action"]).tooltip_text("Set the bands so your headphones + EQ follow the target, then fine-tune by hand").build();
     // wraps inside the card: a long line would widen the card while it changes
@@ -946,10 +1192,12 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     let (hist, pos) = load_history();
     let app: A = Rc::new(App {
         s: RefCell::new(State {
-            preamp, bands, sel: 0, grab: None, hover: None, focus: None, legend_rows: vec![], curves: [None, None], curve_names: [NONE.into(), NONE.into()],
-            max_boost: 0.0, note: Some(if hist.is_empty() { "opened".into() } else { opened.unwrap_or_default() }).filter(|n| !n.is_empty()), hist, pos, pending: None, restoring: false, cache: None, meter_text_at: None, layer: None, fps: (0, Instant::now(), 0.0), shown: vec![-120.0; spectrum::POINTS], preview: None,
+            preamp, bands, sel: 0, grab: None, hover: None, focus: None, legend_rows: vec![], status: String::new(), rate: None, hidden: std::fs::read_to_string(prefs_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|p| serde_json::from_value(p["hidden"].clone()).ok())
+                // default: only the EQ and the music; the curve overlays are a click away in the legend
+                .unwrap_or_else(|| ["Headphones (measured)", "With EQ", "Target"].map(String::from).to_vec()), curves: [None, None], curve_names: [NONE.into(), NONE.into()],
+            max_boost: 0.0, note: Some(if hist.is_empty() { "opened".into() } else { opened.unwrap_or_default() }).filter(|n| !n.is_empty()), hist, pos, pending: None, restoring: false, cache: None, meter_text_at: None, layer: None, fps: (0, Instant::now(), 0.0), shown: vec![-120.0; spectrum::POINTS], preview: None, dacs: vec![], model: None,
         }),
-        ui: Ui { win: win.clone(), title, graph: graph.clone(), meter: meter.clone(), meter_text, eq_on: eq_on.clone(), auto: auto.clone(), pre: pre.clone(), pre_btn, explain, strips, hist_list: hist_list.clone(), preset_list, preset_name: preset_name.clone(), presets_btn, fit_btn: fit_btn.clone(), fit_report },
+        ui: Ui { win: win.clone(), title, rate_warn, graph: graph.clone(), meter: meter.clone(), meter_text, eq_on: eq_on.clone(), auto: auto.clone(), pre: pre.clone(), pre_btn, explain, strips, hist_list: hist_list.clone(), preset_list, preset_name: preset_name.clone(), presets_btn, fit_btn: fit_btn.clone(), fit_report, dac_dd: dac_dd.clone(), hp_dd: hp_dd.clone(), preset_all: preset_all.clone() },
         quiet: Cell::new(false),
         spec: spectrum::start(),
         link: tx,
@@ -979,6 +1227,108 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     }
     { let a = app.clone(); presets_pop.connect_show(move |_| a.fill_presets()); }
     { let a = app.clone(); presets_pop.connect_closed(move |_| a.preview_end()); }
+    { let a = app.clone(); preset_all.connect_toggled(move |_| a.fill_presets()); }
+    {
+        // add headphones: a CSV lands in curves/headphones, the menu is rebuilt and it is selected
+        let use_curve = {
+            let a = app.clone();
+            Rc::new(move |name: &str| {
+                let names = curve_list("headphones");
+                a.ui.hp_dd.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
+                a.ui.hp_dd.set_selected(names.iter().position(|n| n == name).unwrap_or(0) as u32);
+            })
+        };
+        let index: Rc<RefCell<Vec<AutoEq>>> = Default::default();
+        let index_path = home(".local/share/topping-peq/autoeq-index.md");
+        {
+            // the index (about 1 MB) is fetched on first open and again after a week
+            let (index, status, find) = (index.clone(), find_status.clone(), find.clone());
+            add_pop.connect_show(move |_| {
+                find.grab_focus();
+                if !index.borrow().is_empty() {
+                    return;
+                }
+                let (index, status, path) = (index.clone(), status.clone(), index_path.clone());
+                glib::spawn_future_local(async move {
+                    let stale = std::fs::metadata(&path).and_then(|m| m.modified()).map(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(7 * 86400)).unwrap_or(true);
+                    if stale {
+                        status.set_text("Downloading the AutoEQ index…");
+                        if let Err(e) = fetch(format!("{AUTOEQ_RAW}INDEX.md"), path.clone()).await {
+                            status.set_text(&format!("Couldn't get the AutoEQ index: {e}"));
+                        }
+                    }
+                    let list = parse_autoeq_index(&std::fs::read_to_string(&path).unwrap_or_default());
+                    if !list.is_empty() {
+                        status.set_text(&format!("{} measurements from AutoEQ. Type a name, then pick who measured it.", list.len()));
+                    }
+                    *index.borrow_mut() = list;
+                });
+            });
+        }
+        {
+            let (index, list, status, use_curve) = (index.clone(), found_list.clone(), find_status.clone(), use_curve.clone());
+            find.connect_search_changed(move |e| {
+                list.remove_all();
+                let words: Vec<String> = e.text().to_lowercase().split_whitespace().map(String::from).collect();
+                if words.is_empty() {
+                    return;
+                }
+                let hits: Vec<AutoEq> = index.borrow().iter().filter(|r| { let n = r.name.to_lowercase(); words.iter().all(|w| n.contains(w.as_str())) }).take(60).cloned().collect();
+                if hits.is_empty() {
+                    list.append(&gtk::Label::builder().label("No match in AutoEQ. Import a CSV instead.").css_classes(["dim-label"]).margin_top(6).margin_bottom(6).build());
+                }
+                for r in hits {
+                    let lbl = gtk::Label::builder().label(format!("{}  <span alpha=\"55%\">by {}</span>", glib::markup_escape_text(&r.name), glib::markup_escape_text(&r.by))).use_markup(true).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+                    let b = gtk::Button::builder().child(&lbl).css_classes(["flat"]).build();
+                    let (status, use_curve) = (status.clone(), use_curve.clone());
+                    b.connect_clicked(move |_| {
+                        let name = format!("{} ({})", r.name, r.by).replace('/', "-");
+                        let to = curves_dir().join("headphones").join(format!("{name}.csv"));
+                        let file = r.path.rsplit('/').next().unwrap_or_default();
+                        let url = format!("{AUTOEQ_RAW}{}/{file}.csv", r.path);
+                        let (status, use_curve) = (status.clone(), use_curve.clone());
+                        status.set_text(&format!("Downloading {name}…"));
+                        glib::spawn_future_local(async move {
+                            match fetch(url, to.clone()).await {
+                                Ok(()) if Curve::read(&to).is_some() => { status.set_text(&format!("Added {name}")); use_curve(&name); }
+                                Ok(()) => { let _ = std::fs::remove_file(&to); status.set_text("That download isn't a measurement CSV"); }
+                                Err(e) => status.set_text(&format!("Couldn't download {name}: {e}")),
+                            }
+                        });
+                    });
+                    list.append(&b);
+                }
+            });
+        }
+        {
+            let (win, status, use_curve, pop) = (win.clone(), find_status.clone(), use_curve.clone(), add_pop.clone());
+            import.connect_clicked(move |_| {
+                let f = gtk::FileFilter::new();
+                f.set_name(Some("Measurement CSV"));
+                f.add_pattern("*.csv");
+                f.add_pattern("*.txt");
+                let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+                filters.append(&f);
+                let dlg = gtk::FileDialog::builder().title("Import headphone measurement").filters(&filters).build();
+                let (status, use_curve) = (status.clone(), use_curve.clone());
+                pop.popdown();
+                dlg.open(Some(&win), gtk::gio::Cancellable::NONE, move |res| {
+                    let Some(src) = res.ok().and_then(|f| f.path()) else { return };
+                    if Curve::read(&src).is_none() {
+                        status.set_text("That file has no frequency,dB rows");
+                        return;
+                    }
+                    let name = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                    let to = curves_dir().join("headphones").join(format!("{name}.csv"));
+                    let _ = std::fs::create_dir_all(to.parent().unwrap());
+                    match std::fs::copy(&src, &to) {
+                        Ok(_) => use_curve(&name),
+                        Err(e) => status.set_text(&format!("Couldn't import: {e}")),
+                    }
+                });
+            });
+        }
+    }
     {
         let a = app.clone();
         let do_save = move || {
@@ -987,8 +1337,9 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
                 a.ui.preset_name.grab_focus();
                 return;
             }
-            let (p, b) = { let s = a.s.borrow(); (s.preamp, s.bands.clone()) };
-            write_file(&presets_dir().join(format!("{name}.txt")), &eq::dump(p, &b));
+            let (p, b, hp) = { let s = a.s.borrow(); (s.preamp, s.bands.clone(), s.curve_names[0].clone()) };
+            let tag = if hp == NONE { String::new() } else { format!("# Headphones: {hp}\n") };
+            write_file(&presets_dir().join(format!("{name}.txt")), &format!("{tag}{}", eq::dump(p, &b)));
             a.ui.preset_name.set_text("");
             a.fill_presets();
         };
@@ -1032,16 +1383,20 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
         let a = app.clone();
         fit_btn.connect_clicked(move |_| if !held.get() { a.autofit() });
     }
-    for (dd, key, folder, names) in dds {
+    for (dd, key, folder) in dds {
         let a = app.clone();
         let k = if key == "src" { 0 } else { 1 };
         let load = move |dd: &gtk::DropDown, save: bool| {
-            let name = names[dd.selected() as usize].clone();
+            let name = dd_text(dd);
             let curve = if name == NONE { None } else { Curve::read(&curves_dir().join(folder).join(format!("{name}.csv"))) };
             { let mut s = a.s.borrow_mut(); s.curves[k] = curve; s.curve_names[k] = name.clone(); }
             a.update_fit_btn();
             if save {
+                // picking a curve means you want to see it: show its lines if they were hidden
+                let show: &[&str] = if k == 0 { &["Headphones (measured)", "With EQ"] } else { &["Target", "With EQ"] };
+                let hidden = { let mut s = a.s.borrow_mut(); s.hidden.retain(|n| !show.contains(&n.as_str())); s.hidden.clone() };
                 let mut p: serde_json::Value = std::fs::read_to_string(prefs_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::json!({}));
+                p["hidden"] = hidden.into();
                 p[key] = name.into();
                 write_file(&prefs_path(), &p.to_string());
             }
@@ -1088,6 +1443,20 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     {
         let a = app.clone();
         drag.connect_drag_begin(move |_, x, y| {
+            // a click on a legend key hides or shows that line
+            let key = a.s.borrow().legend_rows.iter().find(|r| y < LEGEND_H && r.1 <= x && x < r.2).map(|r| r.0);
+            if let Some(k) = key {
+                let hidden = {
+                    let mut s = a.s.borrow_mut();
+                    if let Some(i) = s.hidden.iter().position(|n| n == k) { s.hidden.remove(i); } else { s.hidden.push(k.into()); }
+                    s.hidden.clone()
+                };
+                let mut p: serde_json::Value = std::fs::read_to_string(prefs_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::json!({}));
+                p["hidden"] = hidden.into();
+                write_file(&prefs_path(), &p.to_string());
+                a.ui.graph.queue_draw();
+                return;
+            }
             let (w, h) = size(&a.ui.graph);
             let hit = nearest(&a.s.borrow().bands, x, y, w, h);
             if let Some(i) = hit {
@@ -1185,26 +1554,31 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
                 a.ui.meter.queue_draw();
             }
             while let Ok(m) = srx.try_recv() {
-                a.ui.title.set_subtitle(&m);
+                a.s.borrow_mut().status = m;
+                a.show_status();
             }
             let due = a.s.borrow().meter_text_at.is_none_or(|t| t.elapsed() > Duration::from_millis(200)); // text relayout is costly: 5/s
             if due {
                 a.s.borrow_mut().meter_text_at = Some(Instant::now());
                 if !playing {
-                    a.ui.meter_text.set_text("silent");
+                    a.ui.meter_text.set_visible(false);
                     a.ui.meter.set_tooltip_text(Some("Input level (before EQ), left and right: nothing playing"));
                     a.ui.meter.queue_draw();
                 } else {
                     let boost = { let s = a.s.borrow(); s.max_boost + s.preamp };
                     let risk = hold + boost;
-                    a.ui.meter_text.set_text(&if risk > 0.0 { "may clip".into() } else { format!("{:.1} dB spare", -risk) });
-                    a.ui.meter.set_tooltip_text(Some(&format!("Input level (before EQ), left and right · peak {hold:.1} dB · avg {rms:.0} dB{}", if risk > 0.0 { format!(" · EQ adds +{} dB", g(boost)) } else { String::new() })));
+                    a.ui.meter_text.set_text("may clip"); // only worth header space when it's a problem
+                    a.ui.meter_text.set_visible(risk > 0.0);
+                    a.ui.meter.set_tooltip_text(Some(&format!("Input level (before EQ), left and right · peak {hold:.1} dB · avg {rms:.0} dB · {}", if risk > 0.0 { format!("may clip: EQ adds +{} dB", g(boost)) } else { format!("{:.1} dB spare", -risk) })));
                 }
             }
             glib::ControlFlow::Continue
         });
     }
 
+    { let a = app.clone(); dac_dd.connect_selected_notify(move |_| if !a.quiet.get() { a.use_dac() }); }
+    app.scan_dacs();
+    { let a = app.clone(); glib::timeout_add_local(Duration::from_secs(2), move || { a.scan_dacs(); a.check_rate(); glib::ControlFlow::Continue }); } // plug / unplug / VM
     app.update_fit_btn();
     app.changed(false);
     app.record();
@@ -1217,6 +1591,30 @@ fn main() -> glib::ExitCode {
     let (preamp, bands) = std::fs::read_to_string(&src).ok().and_then(|t| eq::parse(&t).ok()).unwrap_or_else(|| (0.0, (0..10).map(Band::default_for).collect()));
     let opened = arg.map(|p| format!("opened {}", p.file_name().unwrap_or_default().to_string_lossy()));
     let gapp = adw::Application::builder().application_id("local.topping.peq.rs").build();
-    gapp.connect_activate(move |a| build(a, preamp, bands.clone(), opened.clone()));
+    // one instance: a second launch activates this one (same app id over D-Bus); show the window it has
+    gapp.connect_activate(move |a| match a.active_window() {
+        Some(w) => w.present(),
+        None => build(a, preamp, bands.clone(), opened.clone()),
+    });
     gapp.run_with_args::<&str>(&[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autoeq_index_and_preset_tags() {
+        let md = "# Index\n- [AFUL MagicOne (foam eartips)](./Jaytiss/in-ear/AFUL%20MagicOne%20(foam%20eartips)) by Jaytiss\n- [1MORE Aero](./HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero) by HypetheSonics on GRAS RA0045\n";
+        let r = parse_autoeq_index(md);
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].name.as_str(), r[0].path.as_str(), r[0].by.as_str()), ("AFUL MagicOne (foam eartips)", "Jaytiss/in-ear/AFUL%20MagicOne%20(foam%20eartips)", "Jaytiss"));
+        assert_eq!(r[1].by, "HypetheSonics on GRAS RA0045");
+        assert_eq!(preset_headphones("# Headphones: AFUL MagicOne\nPreamp: -6 dB\n").as_deref(), Some("AFUL MagicOne"));
+        assert_eq!(preset_headphones("Preamp: -6 dB\n"), None);
+        assert_eq!(live_rate("PEQ on, 352.8 kHz, fw 0.57  ·  82 writes ok", 176_400), "PEQ on, 176.4 kHz, fw 0.57  ·  82 writes ok");
+        assert_eq!(live_rate("no DAC", 48_000), "no DAC");
+        assert_eq!(sink_rate("53473\talsa_output.usb-Topping_D90_III_Discrete-00.HiFi__Headphones__sink\tPipeWire\ts32le 2ch 352800Hz\tRUNNING"), Some(352_800));
+        assert!(eq::parse("# Headphones: X\nPreamp: -6 dB\n").is_ok()); // the tag doesn't break loading
+    }
 }

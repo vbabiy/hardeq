@@ -34,4 +34,4 @@ so a drag costs a few writes. Tests: `cd rust && cargo test`.
 - Writes are **live only**: saving into one of the DAC's 5 preset slots isn't decoded yet.
 - PEQ must be on in the DAC itself, or it accepts writes and ignores them: hold the front power button while
   flipping the rear power switch on. The window's subtitle shows whether it is on.
-- PEQ works up to 192 kHz. Both channels get the same filters.
+- PEQ works up to 192 kHz (Topping Tune agrees); the window warns above that. Both channels get the same filters.

@@ -53,7 +53,8 @@ In L+R mode both left and right subs are written with the same values.
 
 - `12 04`: bit 0 = DeviceEQ (128 off, 129 on; Topping Tune tests `device_eq_status == 129`). Writes are accepted but inaudible while off.
 - `11 07`: sample rate in Hz. Topping Tune says "PEQ does not support the current sampling rate" at 768 kHz.
-- `12 01` = hw 0x106, `12 02` = fw 0x57, `11 12`, `11 13` = 4000, `11 16`: meaning unknown.
+- `12 01` = hw 0x106, `12 02` = fw 0x57, `11 12`, `11 13` = 4000, `11 16`: "high sampling rate auto mute" (0/1; Topping Tune 1.16 logs it as `Sa_hight_sample_auto_mute` and shows it as System Setting "High sampling rate mute"). Presumably mutes the output at rates the PEQ can't handle instead of playing without EQ.
+- PEQ rate limit: Topping Tune shows "PEQ does not support the current sampling rate" when `11 07` is above 192000 (its check is `rate < 192001`, from decompiling ToppingTune.exe 1.16). Rates it names: 44.1k to 768k PCM, 2.82 to 22.57 MHz DSD.
 
 ## Session
 

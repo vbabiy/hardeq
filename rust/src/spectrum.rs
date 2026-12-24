@@ -59,8 +59,9 @@ fn run(out: Arc<Mutex<Spec>>) {
         if let Some(name) = Command::new("pactl").args(["list", "short", "sinks"]).output().ok().and_then(|o| {
             String::from_utf8_lossy(&o.stdout).lines().find(|l| l.contains("Topping")).and_then(|l| l.split_whitespace().nth(1).map(String::from))
         }) {
+            // passive: listening must never keep the DAC running at our rate (it would block PipeWire switching to the track's rate)
             if let Ok(mut p) = Command::new("pw-record")
-                .args(["-P", "stream.capture.sink=true", "--target", &name, "--rate", "48000", "--channels", "2", "--format", "f32", "--raw", "-"])
+                .args(["-P", "{ stream.capture.sink=true node.passive=true }", "--target", &name, "--rate", "48000", "--channels", "2", "--format", "f32", "--raw", "-"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()

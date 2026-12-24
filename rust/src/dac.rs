@@ -23,10 +23,55 @@ pub fn preamp_q25(db: f64) -> i64 {
     (10f64.powf(db / 20.0) * (1u64 << 25) as f64).round() as i64
 }
 
+/// What differs between DAC models. Only the D90 III is supported; Topping's other DACs on this USB id
+/// (DX1 II, DX5 II, E50 II, DX9 Discrete, D900) take gain in 0.1 dB and a table-based preamp (see eqcaps),
+/// so each needs its own profile, checked on the real device, before it is listed here.
+pub struct Model {
+    pub name: &'static str,      // as the DAC reports it over USB (HID_NAME)
+    pub gain_units_per_db: f64,  // the D90 III takes 0.5 dB steps
+    pub preamp: fn(f64) -> i64,  // preamp dB -> wire value
+}
+
+pub const MODELS: &[Model] = &[Model { name: "Topping D90 III Discrete", gain_units_per_db: 2.0, preamp: preamp_q25 }];
+
+/// A connected Topping DAC on this USB id; `model` is None when it isn't supported yet.
+#[derive(Clone, PartialEq)]
+pub struct Found {
+    pub path: String,
+    pub name: String,
+    pub model: Option<&'static Model>,
+}
+
+impl PartialEq for Model {
+    fn eq(&self, o: &Model) -> bool {
+        self.name == o.name
+    }
+}
+
+/// Every Topping DAC on USB id 152a:8750, read from sysfs.
+pub fn scan() -> Vec<Found> {
+    let mut out: Vec<Found> = std::fs::read_dir("/sys/class/hidraw")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let ue = std::fs::read_to_string(e.path().join("device/uevent")).ok()?;
+            if !ue.to_uppercase().contains("HID_ID=0003:0000152A:00008750") {
+                return None;
+            }
+            let name = ue.lines().find_map(|l| l.strip_prefix("HID_NAME=")).unwrap_or("Topping DAC").trim().to_string();
+            let model = MODELS.iter().find(|m| m.name == name);
+            Some(Found { path: format!("/dev/{}", e.file_name().to_string_lossy()), name, model })
+        })
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
 /// {(cmd, sub): value} the DAC should hold. A switched-off band only sets its enable, so its values stay put.
 /// EQ off keeps the preamp: an A/B at the same volume, only the EQ's shape changes.
-pub fn targets(preamp: f64, bands: &[Band], bypass: bool) -> Target {
-    let pq = preamp_q25(preamp);
+pub fn targets(model: &Model, preamp: f64, bands: &[Band], bypass: bool) -> Target {
+    let pq = (model.preamp)(preamp);
     let mut out = Target::from([((0x9c, 1), pq), ((0x9c, 2), 1), ((0x9c, 3), pq), ((0x9c, 4), 1)]);
     for (i, cmd) in BAND_CMDS.enumerate() {
         for ch in [LEFT, RIGHT] {
@@ -34,7 +79,7 @@ pub fn targets(preamp: f64, bands: &[Band], bypass: bool) -> Target {
                 Some(b) if b.on && !bypass => {
                     out.insert((cmd, ch), b.kind as i64);
                     out.insert((cmd, ch + 1), b.fc.round() as i64);
-                    out.insert((cmd, ch + 2), (b.gain * 2.0).round() as i64); // 0.5 dB steps
+                    out.insert((cmd, ch + 2), (b.gain * model.gain_units_per_db).round() as i64);
                     out.insert((cmd, ch + 3), (b.q * 10000.0).round() as i64);
                     out.insert((cmd, ch + 4), 1);
                 }
@@ -47,25 +92,14 @@ pub fn targets(preamp: f64, bands: &[Band], bypass: bool) -> Target {
     out
 }
 
-fn find_hidraw() -> Result<String, String> {
-    for e in std::fs::read_dir("/sys/class/hidraw").map_err(|e| e.to_string())?.flatten() {
-        let ue = std::fs::read_to_string(e.path().join("device/uevent")).unwrap_or_default().to_uppercase();
-        if ue.contains("HID_ID=0003:0000152A:00008750") {
-            return Ok(format!("/dev/{}", e.file_name().to_string_lossy()));
-        }
-    }
-    Err("D90 not found: plugged in, and not passed to a VM?".into())
-}
-
 pub struct Dac {
     f: File,
     reopened: Option<Instant>,
 }
 
 impl Dac {
-    pub fn open() -> Result<Dac, String> {
-        let path = find_hidraw()?;
-        let f = OpenOptions::new().read(true).write(true).open(&path).map_err(|e| format!("{path}: {e} (udev rule installed?)"))?;
+    pub fn open(path: &str) -> Result<Dac, String> {
+        let f = OpenOptions::new().read(true).write(true).open(path).map_err(|e| format!("{path}: {e} (udev rule installed?)"))?;
         Ok(Dac { f, reopened: None })
     }
 
@@ -134,22 +168,44 @@ fn describe(st: &HashMap<Key, i64>) -> String {
     format!("{peq}, {} kHz, fw 0.{:x}", crate::eq::g(khz), st.get(&(0x12, 0x02)).unwrap_or(&0))
 }
 
-/// Background thread: takes the newest target, writes only the values that differ, reports a status line.
-pub fn link(rx: Receiver<Target>, status: Sender<String>) {
+pub enum Msg {
+    Use(Option<String>), // the hidraw path of the DAC to talk to (None: none)
+    Set(Target),
+}
+
+/// Background thread: talks to the chosen DAC, writes only the values that differ, reports a status line.
+pub fn link(rx: Receiver<Msg>, status: Sender<String>) {
     let (mut dac, mut sent, mut peq, mut msg): (Option<Dac>, Target, String, String) = (None, Target::new(), String::new(), "not connected yet".into());
-    while let Ok(mut target) = rx.recv() {
-        while let Ok(newer) = rx.try_recv() {
-            target = newer; // only the latest state matters
+    let (mut path, mut target): (Option<String>, Option<Target>) = (None, None);
+    // Every write makes the DAC reload filters; during a drag that's dozens a second, which crackles at high
+    // sample rates. So write at most one batch per GAP, always the newest values.
+    const GAP: Duration = Duration::from_millis(120);
+    let mut last = Instant::now() - GAP;
+    while let Ok(m) = rx.recv() {
+        if let Some(left) = GAP.checked_sub(last.elapsed()) {
+            std::thread::sleep(left); // let a drag's intermediate states pile up; only the latest is written
         }
+        for m in std::iter::once(m).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            match m {
+                Msg::Use(p) if p != path => (path, dac) = (p, None), // another DAC: connect afresh, write everything
+                Msg::Use(_) => {}
+                Msg::Set(t) => target = Some(t), // only the latest state matters
+            }
+        }
+        let (Some(p), Some(target)) = (path.clone(), target.clone()) else {
+            // nothing to say yet: the window shows why there's no DAC, and the first write reports the connection
+            continue;
+        };
         let res = (|| -> Result<Option<String>, String> {
             if dac.is_none() {
-                let mut d = Dac::open()?; // status only on connect: the DAC shows "PEQ Config N" for every query
+                let mut d = Dac::open(&p)?; // status only on connect: the DAC shows "PEQ Config N" for every query
                 peq = describe(&d.status().map_err(|e| e.to_string())?);
                 sent.clear();
                 dac = Some(d);
             }
             write(dac.as_mut().unwrap(), &mut sent, &target).map_err(|e| e.to_string())
         })();
+        last = Instant::now();
         match res {
             Ok(m) => msg = m.unwrap_or(msg),
             Err(e) => (dac, peq, msg) = (None, String::new(), format!("DAC: {e}")),
@@ -201,11 +257,14 @@ mod tests {
     fn off_band_only_clears_enable() {
         let mut bands: Vec<Band> = (0..10).map(Band::default_for).collect();
         bands[0].on = false;
-        let t = targets(-3.0, &bands, false);
+        let m = &MODELS[0];
+        let t = targets(m, -3.0, &bands, false);
         assert_eq!(t[&(0x91, 5)], 0);
         assert!(!t.contains_key(&(0x91, 2)));
         assert_eq!(t[&(0x92, 3)], 0);
         assert_eq!(t[&(0x9c, 1)], preamp_q25(-3.0));
-        assert_eq!(targets(-3.0, &bands, true)[&(0x9c, 1)], preamp_q25(-3.0)); // EQ off keeps the preamp
+        assert_eq!(targets(m, -3.0, &bands, true)[&(0x9c, 1)], preamp_q25(-3.0)); // EQ off keeps the preamp
+        bands[1].gain = -6.0;
+        assert_eq!(targets(m, 0.0, &bands, false)[&(0x92, 3)], -12); // D90 III: 0.5 dB steps
     }
 }
