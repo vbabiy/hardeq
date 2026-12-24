@@ -50,11 +50,43 @@ fn history_path() -> PathBuf { home(".config/topping-peq/history.json") }
 fn presets_dir() -> PathBuf { home(".config/topping-peq/presets") }
 fn curves_dir() -> PathBuf { home(".local/share/topping-peq/curves") }
 /// Curve names (CSV stems) in curves/<folder>, sorted, with "(none)" first.
-fn curve_list(folder: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(curves_dir().join(folder)).into_iter().flatten().flatten().filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().to_string()).filter(|_| e.path().extension().is_some_and(|x| x == "csv"))).collect();
-    names.sort_by_key(|n| n.to_lowercase());
+/// Curves live in <folder>/<type>/<name>.csv (type: in-ear, over-ear, any...) or loose in <folder>/ (type unknown).
+/// Returns (name, type, path); type is "" for loose files.
+fn curve_files(folder: &str) -> Vec<(String, String, PathBuf)> {
+    let csvs = |dir: &std::path::Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "csv")).collect()
+    };
+    let root = curves_dir().join(folder);
+    let mut out: Vec<(String, String, PathBuf)> = csvs(&root).into_iter().map(|p| (String::new(), p)).chain(
+        std::fs::read_dir(&root).into_iter().flatten().flatten().filter(|e| e.path().is_dir())
+            .flat_map(|e| { let ty = e.file_name().to_string_lossy().to_string(); csvs(&e.path()).into_iter().map(move |p| (ty.clone(), p)) }),
+    ).map(|(ty, p)| (p.file_stem().unwrap_or_default().to_string_lossy().to_string(), ty, p)).collect();
+    out.sort_by_key(|c| c.0.to_lowercase());
+    out
+}
+
+/// Menu names: with a type, only curves of that type, "any" and untyped ones (everything if that type has no folder).
+fn curve_list(folder: &str, ty: &str) -> Vec<String> {
+    let files = curve_files(folder);
+    let ty = if files.iter().any(|c| c.1 == ty) { ty } else { "" };
+    let mut names: Vec<String> = files.into_iter().filter(|c| ty.is_empty() || c.1.is_empty() || c.1 == ty || c.1 == "any").map(|c| c.0).collect();
+    names.dedup();
     names.insert(0, NONE.into());
     names
+}
+
+fn curve_path(folder: &str, name: &str) -> Option<PathBuf> {
+    curve_files(folder).into_iter().find(|c| c.0 == name).map(|c| c.2)
+}
+
+/// "in-ear" / "over-ear" / "" from the folder the headphones' curve sits in.
+fn curve_type(folder: &str, name: &str) -> String {
+    curve_files(folder).into_iter().find(|c| c.0 == name).map(|c| c.1).unwrap_or_default()
+}
+
+/// AutoEQ result paths name the type: "Super Review/in-ear/...", "crinacle/711 in-ear/...".
+fn autoeq_type(path: &str) -> &'static str {
+    ["in-ear", "over-ear", "earbud"].into_iter().find(|t| path.contains(t)).unwrap_or("")
 }
 
 fn curve_dd(names: &[String]) -> gtk::DropDown {
@@ -1125,7 +1157,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     head.pack_end(&expand);
     // your headphones: the measurement on the graph, what Auto-fit corrects, and which presets are shown
     let prefs: serde_json::Value = std::fs::read_to_string(prefs_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let hp_names = curve_list("headphones");
+    let hp_names = curve_list("headphones", "");
     let hp_dd = curve_dd(&hp_names);
     hp_dd.set_tooltip_text(Some("Your headphones (type to search)"));
     if let Some(i) = prefs.get("src").and_then(|v| v.as_str()).and_then(|p| hp_names.iter().position(|n| n == p)) {
@@ -1167,7 +1199,9 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     card.append(&gtk::Label::builder().label("COMPARE CURVES").xalign(0.0).css_classes(["caption-heading", "dim-label"]).margin_top(12).margin_start(14).margin_end(14).build());
     let mut dds = vec![(hp_dd.clone(), "src", "headphones")];
     for (key, folder, label) in [("tgt", "targets", "Target")] {
-        let names = curve_list(folder);
+        // targets for the chosen headphones' type (in-ear / over-ear) plus "any"
+        let hp_type = prefs.get("src").and_then(|v| v.as_str()).map(|n| curve_type("headphones", n)).unwrap_or_default();
+        let names = curve_list(folder, &hp_type);
         let dd = curve_dd(&names);
         if let Some(i) = prefs.get(key).and_then(|v| v.as_str()).and_then(|p| names.iter().position(|n| n == p)) {
             dd.set_selected(i as u32);
@@ -1266,7 +1300,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
         let use_curve = {
             let a = app.clone();
             Rc::new(move |name: &str| {
-                let names = curve_list("headphones");
+                let names = curve_list("headphones", "");
                 a.ui.hp_dd.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
                 a.ui.hp_dd.set_selected(names.iter().position(|n| n == name).unwrap_or(0) as u32);
             })
@@ -1316,7 +1350,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
                     let (status, use_curve) = (status.clone(), use_curve.clone());
                     b.connect_clicked(move |_| {
                         let name = format!("{} ({})", r.name, r.by).replace('/', "-");
-                        let to = curves_dir().join("headphones").join(format!("{name}.csv"));
+                        let to = curves_dir().join("headphones").join(autoeq_type(&r.path)).join(format!("{name}.csv"));
                         let file = r.path.rsplit('/').next().unwrap_or_default();
                         let url = format!("{AUTOEQ_RAW}{}/{file}.csv", r.path);
                         let (status, use_curve) = (status.clone(), use_curve.clone());
@@ -1416,14 +1450,23 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
         let a = app.clone();
         fit_btn.connect_clicked(move |_| if !held.get() { a.autofit() });
     }
+    let tgt_dd = dds[1].0.clone();
     for (dd, key, folder) in dds {
-        let a = app.clone();
+        let (a, tgt_dd) = (app.clone(), tgt_dd.clone());
         let k = if key == "src" { 0 } else { 1 };
         let load = move |dd: &gtk::DropDown, save: bool| {
             let name = dd_text(dd);
-            let curve = if name == NONE { None } else { Curve::read(&curves_dir().join(folder).join(format!("{name}.csv"))) };
+            let curve = if name == NONE { None } else { curve_path(folder, &name).and_then(|p| Curve::read(&p)) };
             { let mut s = a.s.borrow_mut(); s.curves[k] = curve; s.curve_names[k] = name.clone(); }
             a.update_fit_btn();
+            if k == 0 && save {
+                // new headphones: offer only the targets made for their type
+                let names = curve_list("targets", &curve_type("headphones", &name));
+                let cur = dd_text(&tgt_dd);
+                let model = gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+                tgt_dd.set_model(Some(&model));
+                tgt_dd.set_selected(names.iter().position(|n| *n == cur).unwrap_or(0) as u32);
+            }
             if save {
                 // picking a curve means you want to see it: show its lines if they were hidden
                 let show: &[&str] = if k == 0 { &["Headphones (measured)", "With EQ"] } else { &["Target", "With EQ"] };
@@ -1639,6 +1682,14 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoeq_types() {
+        assert_eq!(autoeq_type("Super Review/in-ear/AFUL%20Acoustics%20MagicOne"), "in-ear");
+        assert_eq!(autoeq_type("crinacle/EARS + 711 over-ear/HIFIMAN%20Arya"), "over-ear");
+        assert_eq!(autoeq_type("Rtings/earbud/Apple%20AirPods"), "earbud");
+        assert_eq!(autoeq_type("Someone/headphones/X"), "");
+    }
 
     #[test]
     fn autoeq_index_and_preset_tags() {
