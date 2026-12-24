@@ -13,6 +13,48 @@ const RIGHT: u8 = 0x06;
 pub type Key = (u8, u8);
 pub type Target = BTreeMap<Key, i64>;
 
+/// Append a line to ~/.local/state/topping-peq/hid.log (every frame sent, connects, errors).
+pub fn log(line: &str) {
+    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/topping-peq/hid.log");
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 << 20) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old")); // keep it bounded: one 5 MB generation
+    }
+    let t = gtk::glib::DateTime::now_local().and_then(|d| d.format("%H:%M:%S.%f")).map(|s| s.to_string()).unwrap_or_default();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{t} {line}");
+    }
+}
+
+/// One USB connection of a DAC: boot id + the kernel's HID instance (its .NNNN suffix grows on every replug or
+/// power cycle). While it's unchanged the DAC still holds what we last sent, so a reopened window needn't rewrite it.
+fn connection_id(path: &str) -> String {
+    let dev = std::fs::canonicalize(format!("/sys/class/hidraw/{}/device", path.trim_start_matches("/dev/"))).unwrap_or_default();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    format!("{} {}", boot.trim(), dev.display())
+}
+
+fn sent_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/topping-peq/sent.json")
+}
+
+/// What we last sent to this connection, if it's the one we saved (else empty: write everything).
+/// shortcut: a change made on the DAC itself (front-panel preset switch) isn't seen; reopen after a replug to resync.
+fn load_sent(path: &str) -> Target {
+    let Ok(v) = std::fs::read_to_string(sent_path()).map_err(|_| ()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|_| ())) else { return Target::new() };
+    if v["conn"].as_str() != Some(&connection_id(path)) {
+        return Target::new();
+    }
+    serde_json::from_value::<Vec<(u8, u8, i64)>>(v["sent"].clone()).unwrap_or_default().into_iter().map(|(c, s, x)| ((c, s), x)).collect()
+}
+
+fn save_sent(path: &str, sent: &Target) {
+    let p = sent_path();
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let list: Vec<(u8, u8, i64)> = sent.iter().map(|(k, v)| (k.0, k.1, *v)).collect();
+    let _ = std::fs::write(p, serde_json::json!({ "conn": connection_id(path), "sent": list }).to_string());
+}
+
 /// 16-byte report: 22 33 20 total index cmd sub <int32 BE> 00 00 66 77 00 (the DAC fills the 2 check bytes).
 pub fn frame(cmd: u8, sub: u8, val: i64) -> [u8; 16] {
     let v = (val as u32).to_be_bytes();
@@ -126,13 +168,16 @@ impl Dac {
                 let mut r = [0u8; 64];
                 let n = self.f.read(&mut r)?;
                 if n >= 11 && r[..2] == [0x22, 0x33] && r[2..11] == f[2..11] {
+                    log(&format!("tx {:02x} {:02x} {:>9} ok", f[5], f[6], i32::from_be_bytes([f[7], f[8], f[9], f[10]])));
                     return Ok(true);
                 }
             }
         }
+        log(&format!("tx {:02x} {:02x} {:>9} NO ECHO", f[5], f[6], i32::from_be_bytes([f[7], f[8], f[9], f[10]])));
         // After being off or asleep the DAC ignores writes until a session is opened (11 01). At most every 30 s.
         if self.reopened.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
             self.reopened = Some(Instant::now());
+            log("no echo: reopening the session (11 01)");
             self.status()?;
             return self.send(f);
         }
@@ -157,6 +202,9 @@ impl Dac {
                 out.insert((r[5], r[6]), i32::from_be_bytes([r[7], r[8], r[9], r[10]]) as i64);
             }
         }
+        let mut raw: Vec<_> = out.iter().map(|(k, v)| format!("{:02x}{:02x}={v}", k.0, k.1)).collect();
+        raw.sort();
+        log(&format!("status: {} [{}]", describe(&out), raw.join(" ")));
         Ok(out)
     }
 }
@@ -187,7 +235,10 @@ pub fn link(rx: Receiver<Msg>, status: Sender<String>) {
         }
         for m in std::iter::once(m).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
             match m {
-                Msg::Use(p) if p != path => (path, dac) = (p, None), // another DAC: connect afresh, write everything
+                Msg::Use(p) if p != path => {
+                    log(&format!("use DAC {p:?} (was {path:?})"));
+                    (path, dac) = (p, None)
+                } // another DAC: connect afresh, write everything
                 Msg::Use(_) => {}
                 Msg::Set(t) => target = Some(t), // only the latest state matters
             }
@@ -198,17 +249,25 @@ pub fn link(rx: Receiver<Msg>, status: Sender<String>) {
         };
         let res = (|| -> Result<Option<String>, String> {
             if dac.is_none() {
+                log(&format!("connect {p}"));
                 let mut d = Dac::open(&p)?; // status only on connect: the DAC shows "PEQ Config N" for every query
                 peq = describe(&d.status().map_err(|e| e.to_string())?);
-                sent.clear();
+                sent = load_sent(&p);
+                msg = "in sync".into(); // replaced by "N writes ok" if anything differs
+                log(&format!("{} values known from the last session on this connection", sent.len()));
                 dac = Some(d);
             }
-            write(dac.as_mut().unwrap(), &mut sent, &target).map_err(|e| e.to_string())
+            let r = write(dac.as_mut().unwrap(), &mut sent, &target).map_err(|e| e.to_string());
+            save_sent(&p, &sent);
+            r
         })();
         last = Instant::now();
         match res {
             Ok(m) => msg = m.unwrap_or(msg),
-            Err(e) => (dac, peq, msg) = (None, String::new(), format!("DAC: {e}")),
+            Err(e) => {
+                log(&format!("error: {e}: dropping the connection"));
+                (dac, peq, msg) = (None, String::new(), format!("DAC: {e}"))
+            }
         }
         let _ = status.send(if peq.is_empty() { msg.clone() } else { format!("{peq}  ·  {msg}") });
     }
@@ -221,6 +280,7 @@ fn write(dac: &mut Dac, sent: &mut Target, target: &Target) -> std::io::Result<O
     }
     // lower the preamp before raising bands, raise it after cutting them: fewer loud blips mid-change
     let pre_down = target[&(0x9c, 1)] < *sent.get(&(0x9c, 1)).unwrap_or(&(1 << 25));
+    log(&format!("batch: {} changed values", diff.len()));
     let mut order = diff.clone();
     order.sort_by_key(|(k, _)| if pre_down { k.0 != 0x9c } else { k.0 == 0x9c });
     let mut bad = 0;

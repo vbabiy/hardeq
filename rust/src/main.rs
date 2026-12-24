@@ -144,6 +144,29 @@ fn seed_presets() {
     let _ = std::fs::write(marker, "");
 }
 
+/// Topping's built-in D90 presets, as the DAC's preset dump (11 13) reports them. Written once as ordinary presets.
+const TOPPING_PRESETS: [(&str, &str); 5] = [
+    ("Topping Bass 1", "Preamp: -3.0 dB\nFilter 1: ON LSC Fc 150 Hz Gain 3.0 dB Q 0.71\n"),
+    ("Topping Bass 2", "Preamp: -6.0 dB\nFilter 1: ON LSC Fc 150 Hz Gain 6.0 dB Q 0.71\n"),
+    ("Topping Airy", "Preamp: -2.0 dB\nFilter 1: ON HSC Fc 4000 Hz Gain 2.0 dB Q 0.50\n"),
+    ("Topping Warm", "Preamp: 0.0 dB\nFilter 1: ON HSC Fc 4000 Hz Gain -2.0 dB Q 0.50\n"),
+    ("Topping Dynamic", "Preamp: -3.0 dB\nFilter 1: ON LSC Fc 150 Hz Gain 3.0 dB Q 0.71\nFilter 2: ON HSC Fc 4000 Hz Gain 2.0 dB Q 0.50\n"),
+];
+
+fn seed_topping_presets() {
+    let marker = presets_dir().join(".topping-copied");
+    if marker.exists() {
+        return; // once: a deleted one stays deleted
+    }
+    for (name, text) in TOPPING_PRESETS {
+        let to = presets_dir().join(format!("{name}.txt"));
+        if !to.exists() {
+            write_file(&to, &format!("# Topping built-in preset (from the D90)\n{text}"));
+        }
+    }
+    let _ = std::fs::write(marker, "");
+}
+
 fn write_file(p: &PathBuf, text: &str) {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -195,6 +218,7 @@ struct State {
     preview: Option<(f64, Vec<Band>, bool)>, // EQ to restore when an Auto-fit preview ends
     dacs: Vec<dac::Found>,                // connected Topping DACs, as listed in the DAC menu
     model: Option<&'static dac::Model>,  // the chosen DAC's model; None = nothing to write to
+    fading: bool,    // no new audio, but the displayed spectrum is still fading out
     shown: Vec<f64>, // spectrum as displayed: eases toward the newest data every frame, so motion is smooth at any data rate
 }
 
@@ -702,16 +726,21 @@ impl App {
             }
         }
         let shown: Vec<f64> = {
-            let target = self.spec.lock().unwrap().db.clone();
+            let (fresh, target) = { let sp = self.spec.lock().unwrap(); (sp.fresh(), sp.db.clone()) };
             let mut s = self.s.borrow_mut();
-            s.shown.iter_mut().zip(&target).for_each(|(v, t)| *v += (t - *v) * 0.45);
+            if fresh {
+                s.shown.iter_mut().zip(&target).for_each(|(v, t)| *v += (t - *v) * 0.45);
+            } else {
+                s.shown.iter_mut().for_each(|v| *v += (-130.0 - *v) * 0.07); // no data (paused): fade out over ~1 s
+            }
+            s.fading = !fresh && s.shown.iter().any(|v| *v > -105.0);
             s.shown.clone()
         };
         let playing = {
             let s = self.s.borrow();
             let (_, _, _, eqc, _) = s.cache.as_ref().unwrap();
             let spec = self.spec.lock().unwrap();
-            let playing = spec.playing();
+            let playing = spec.fresh() || s.fading; // keep drawing while it fades out
             if playing {
                 // music as the DAC plays it, +3 dB/octave tilt so it sits level; -100..0 dBFS = lower 75%
                 let ys = |db: f64| h * (1.0 - 0.75 * ((db + 100.0) / 100.0).clamp(0.0, 1.0));
@@ -1018,6 +1047,7 @@ fn load_history() -> (Vec<Entry>, usize) {
 
 fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<String>) {
     seed_presets();
+    seed_topping_presets();
     let css = gtk::CssProvider::new();
     let mut rules: String = BAND_RGB.iter().enumerate().map(|(i, (r, g, b))| format!(".band{i} {{ color: rgb({:.0},{:.0},{:.0}); font-weight: bold; }}\n", r * 255., g * 255., b * 255.)).collect();
     rules += ".compare-card { background: #2b2b31; border-radius: 12px; border: 1px solid alpha(white, 0.08); box-shadow: 0 8px 28px alpha(black, 0.55); }\n\
@@ -1195,7 +1225,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
             preamp, bands, sel: 0, grab: None, hover: None, focus: None, legend_rows: vec![], status: String::new(), rate: None, hidden: std::fs::read_to_string(prefs_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|p| serde_json::from_value(p["hidden"].clone()).ok())
                 // default: only the EQ and the music; the curve overlays are a click away in the legend
                 .unwrap_or_else(|| ["Headphones (measured)", "With EQ", "Target"].map(String::from).to_vec()), curves: [None, None], curve_names: [NONE.into(), NONE.into()],
-            max_boost: 0.0, note: Some(if hist.is_empty() { "opened".into() } else { opened.unwrap_or_default() }).filter(|n| !n.is_empty()), hist, pos, pending: None, restoring: false, cache: None, meter_text_at: None, layer: None, fps: (0, Instant::now(), 0.0), shown: vec![-120.0; spectrum::POINTS], preview: None, dacs: vec![], model: None,
+            max_boost: 0.0, note: Some(if hist.is_empty() { "opened".into() } else { opened.unwrap_or_default() }).filter(|n| !n.is_empty()), hist, pos, pending: None, restoring: false, cache: None, meter_text_at: None, layer: None, fps: (0, Instant::now(), 0.0), shown: vec![-120.0; spectrum::POINTS], fading: false, preview: None, dacs: vec![], model: None,
         }),
         ui: Ui { win: win.clone(), title, rate_warn, graph: graph.clone(), meter: meter.clone(), meter_text, eq_on: eq_on.clone(), auto: auto.clone(), pre: pre.clone(), pre_btn, explain, strips, hist_list: hist_list.clone(), preset_list, preset_name: preset_name.clone(), presets_btn, fit_btn: fit_btn.clone(), fit_report, dac_dd: dac_dd.clone(), hp_dd: hp_dd.clone(), preset_all: preset_all.clone() },
         quiet: Cell::new(false),
@@ -1547,9 +1577,13 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     // redraw on the display's frame clock while music plays; DAC status lines from the link thread
     {
         let a = app.clone();
+        let was_playing = Cell::new(false);
         graph.add_tick_callback(move |_, _| {
             let (playing, hold, rms) = { let s = a.spec.lock().unwrap(); (s.playing(), s.hold[0].max(s.hold[1]), s.rms[0].max(s.rms[1])) };
-            if playing {
+            let playing = playing || a.s.borrow().fading; // keep redrawing until the fade-out is done
+            // redraw every frame while playing, and once more when it stops (paused: the DAC stops, no more data)
+            let stopped = was_playing.replace(playing) && !playing; // replace first: `||` would skip it while playing
+            if playing || stopped {
                 a.ui.graph.queue_draw();
                 a.ui.meter.queue_draw();
             }
@@ -1616,5 +1650,10 @@ mod tests {
         assert_eq!(live_rate("no DAC", 48_000), "no DAC");
         assert_eq!(sink_rate("53473\talsa_output.usb-Topping_D90_III_Discrete-00.HiFi__Headphones__sink\tPipeWire\ts32le 2ch 352800Hz\tRUNNING"), Some(352_800));
         assert!(eq::parse("# Headphones: X\nPreamp: -6 dB\n").is_ok()); // the tag doesn't break loading
+        for (name, text) in TOPPING_PRESETS {
+            let (_, b) = eq::parse(&format!("# Topping built-in preset (from the D90)\n{text}")).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(b.len(), 10);
+            assert!(b[0].on);
+        }
     }
 }

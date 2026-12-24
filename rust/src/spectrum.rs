@@ -20,6 +20,11 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// Data arrived in the last 100 ms (a pause stops it at once: the DAC suspends, nothing more comes).
+    pub fn fresh(&self) -> bool {
+        self.at.is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+    }
+
     pub fn playing(&self) -> bool {
         self.at.is_some_and(|t| t.elapsed() < Duration::from_millis(500))
     }

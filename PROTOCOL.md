@@ -17,7 +17,7 @@ decode with `./topping_decode.py <pcap> <start-mark> <end-mark>`.
 
 ## Live filter writes (applied at once; DeviceEQ does not need to be ON for writes to be accepted)
 
-`cmd = 0x91 + band` (band 0..10, i.e. 0x91..0x9b; the app shows "EQ Max NUM: 10")
+`cmd = 0x91 + band` (band 0..10, i.e. 0x91..0x9b; the app shows "EQ Max NUM: 10"). The 11th slot (0x9b) is accepted and echoed but has no audible effect on the D90 (A/B listening test against band 2, 2026-12-23); Topping Tune has handlers for it but never shows it on the D90.
 
 | sub | left | right | value |
 |---|---|---|---|
@@ -36,9 +36,15 @@ In L+R mode both left and right subs are written with the same values.
 ## Device / preset commands
 
 - `11 0e = slot`: select a preset (seen 5 Bass 1, 6 Bass 2, 7 Airy, 8 Warm, 9 Dynamic), followed by a `9e` batch upload of its filters.
+  Sent alone, the DAC echoes it and adds `11 02 = 19`; its display reads "PEQ Config <slot+1>" (slot 6 -> "Config 7").
 - `11 0f = previous slot` + `11 10`: 74 frames, all-zero data, sent when leaving a slot. Purpose unknown (read request or save trigger?).
 - On connect: `11 01`, `11 20`, version reads `12 01` = hw (`01 06` = 1.06), `12 02` = fw (`0x57`), `12 03`/`12 04`;
   then `11 13`: 199 frames from the DAC dumping all stored presets (names packed 4 chars per word, byte-reversed: "Bass1").
+  Layout (read 2026-12-23): 5 presets x 39 words, then 4 trailing words. Per preset: 4 name words, 1 word (=1), preamp
+  (Q25 linear, e.g. 23754725 = -3 dB), then 11 bands x 3 words: `gain_steps<<16 | type<<8 | on` (signed byte, 0.5 dB
+  steps), Fc in Hz, Q x 10000. Factory contents: Bass 1 = LS 150 Hz +3 dB Q 0.71, pre -3; Bass 2 = LS 150 +6, pre -6;
+  Airy = HS 4 kHz +2 Q 0.5, pre -2; Warm = HS 4 kHz -2, pre 0; Dynamic = LS 150 +3 and HS 4 kHz +2, pre -3.
+  Live edits (91..9c) do not change these stored presets.
 - Status poll: the app keeps reading `91 0x` and `9c 0x`, so the current state can be read back.
 
 ## Open questions
