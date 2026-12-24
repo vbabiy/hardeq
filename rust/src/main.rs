@@ -313,7 +313,7 @@ impl App {
             }
         }
         self.ui.pre_btn.set_tooltip_text(Some(&format!("Preamp {label}{}: overall volume before the EQ", if auto { " (auto: keeps boosts from clipping)" } else { "" })));
-        self.ui.explain.set_text(&eq::explain(preamp, &bands, bypass));
+        self.ui.explain.set_visible(false); // only shows a preset load error
         self.refresh();
         self.ui.graph.queue_draw();
         if let Some(m) = self.s.borrow().model {
@@ -508,7 +508,10 @@ impl App {
 
     fn load_preset(self: &A, path: &PathBuf, stem: &str) {
         match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| eq::parse(&t)) {
-            Err(e) => self.ui.explain.set_text(&format!("Could not load {stem}: {e}")),
+            Err(e) => {
+                self.ui.explain.set_text(&format!("Could not load {stem}: {e}"));
+                self.ui.explain.set_visible(true);
+            }
             Ok((preamp, bands)) => {
                 {
                     let mut s = self.s.borrow_mut();
@@ -1207,7 +1210,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
         strips.push((col, on, ty, knobs));
         let _ = reset; // connected below through the strip's header
     }
-    let explain = gtk::Label::builder().xalign(0.0).wrap(true).margin_start(12).margin_end(12).margin_top(6).css_classes(["heading"]).tooltip_text("drag a dot or turn a knob · scroll = finer · right-click dot = on/off · double-click = reset").build();
+    let explain = gtk::Label::builder().xalign(0.0).wrap(true).margin_start(12).margin_end(12).margin_top(6).css_classes(["error"]).visible(false).build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&head);
     content.append(&over);

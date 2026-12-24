@@ -82,33 +82,6 @@ pub fn g(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn region(hz: f64) -> &'static str {
-    if hz < 250.0 { "bass" } else if hz < 2000.0 { "mids" } else if hz < 6000.0 { "upper mids" } else { "treble" }
-}
-
-/// One plain-language line: what the EQ does to the sound and the overall volume.
-pub fn explain(preamp: f64, bands: &[Band], bypass: bool) -> String {
-    if bypass {
-        return format!("EQ off: you hear the music as recorded (preamp kept at {} dB so the volume matches)", g(preamp));
-    }
-    let mut parts = vec![if preamp < 0.0 { format!("{} dB quieter overall (preamp)", g(-preamp)) } else { "overall volume unchanged".into() }];
-    let mut on: Vec<&Band> = bands.iter().filter(|b| b.on).collect();
-    on.sort_by(|a, b| a.fc.total_cmp(&b.fc));
-    for b in on {
-        let word = if b.gain > 0.0 { "boost" } else { "cut" };
-        let (f, a) = (fmt_hz(b.fc), g(b.gain.abs()));
-        match b.kind {
-            1 if b.gain != 0.0 => parts.push(format!("{word} {} {a} dB around {f}", region(b.fc))),
-            4 if b.gain != 0.0 => parts.push(format!("{word} everything below {f} by {a} dB")),
-            5 if b.gain != 0.0 => parts.push(format!("{word} everything above {f} by {a} dB")),
-            2 => parts.push(format!("remove sound above {f}")),
-            3 => parts.push(format!("remove sound below {f}")),
-            _ => {}
-        }
-    }
-    if parts.len() > 1 || preamp < 0.0 { format!("EQ: {}", parts.join(" · ")) } else { "EQ: flat, no change to the sound".into() }
-}
-
 /// Plain words for what changed between two band sets.
 pub fn describe_change(ob: &[Band], oa: bool, nb: &[Band], na: bool) -> String {
     let mut out = vec![];
@@ -238,13 +211,5 @@ mod tests {
         let b = Band { kind: 1, fc: 1000.0, gain: 6.0, q: 1.0, on: true };
         assert!((band_db(&b, 1000.0) - 6.0).abs() < 0.01);
         assert!(band_db(&b, 20.0).abs() < 0.1);
-    }
-
-    #[test]
-    fn explain_words() {
-        let mut bands: Vec<Band> = (0..10).map(Band::default_for).collect();
-        assert_eq!(explain(0.0, &bands, false), "EQ: flat, no change to the sound");
-        bands[1].gain = -3.0;
-        assert!(explain(-1.5, &bands, false).contains("cut bass 3 dB around 63 Hz"));
     }
 }

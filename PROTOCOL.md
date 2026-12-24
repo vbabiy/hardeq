@@ -31,6 +31,7 @@ Preamp: `cmd 0x9c`, sub 01 = left gain, 02 = left enable, 03 = right gain, 04 = 
 Gain is linear Q25: `round(10**(dB/20) * 2**25)` (0 dB = 0x02000000, -3 dB = 0x016a77c4, -6 dB = 0x01009b95).
 
 Batch: `9e 01 = 1` ... writes ... `9e 01 = 0` wraps a whole-channel upload (preset switch, mode change).
+The D90 mutes its output while `9e 01 = 1` (tested 2026-12-23: ~2.2 s of silence per preset upload); that is how Topping Tune avoids clicks on preset switches. Not used by our app: hover previews must stay audible.
 In L+R mode both left and right subs are written with the same values.
 
 ## Device / preset commands
