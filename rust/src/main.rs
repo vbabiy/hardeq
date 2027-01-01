@@ -1133,6 +1133,11 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     css.load_from_string(&rules);
     gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
+    // the icon from the repo's data/icons (like tunings/), so it shows without installing anything
+    if let Some(d) = gtk::gdk::Display::default() {
+        gtk::IconTheme::for_display(&d).add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../data/icons"));
+    }
+    gtk::Window::set_default_icon_name("io.github.vbabiy.HardEQ");
     let win = adw::ApplicationWindow::builder().application(gapp).title("HardEQ").default_width(1400).default_height(1000).build();
     // centre: your headphones, with the DAC's status under them
     let title = gtk::Label::builder().label("connecting…").css_classes(["caption", "dim-label"]).ellipsize(gtk::pango::EllipsizeMode::End).build();

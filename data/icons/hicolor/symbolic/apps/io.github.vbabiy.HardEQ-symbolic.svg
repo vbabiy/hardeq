@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- GNOME monochrome symbolic icon (16x16 pixel grid; GTK/Shell recolors #222222 automatically) -->
+  <g fill="#222222">
+    <!-- Outer rounded-square faceplate frame (pixel-snapped 1px border on pixels 1 & 14) -->
+    <rect x="1.5" y="1.5" width="13" height="13" rx="2.5"
+          fill="none" stroke="#222222" stroke-width="1"/>
+
+    <!-- Smooth parametric EQ curve joining cleanly into the active ringed node -->
+    <path d="M 2.3 6.8 C 3.3 6.7 3.8 4.5 5.0 4.5 C 6.4 4.5 6.6 8.3 8.0 8.3 C 9.0 8.3 9.3 6.6 9.85 5.55"
+          fill="none" stroke="#222222" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 12.35 5.35 C 12.75 5.85 13.1 6.2 13.7 6.3"
+          fill="none" stroke="#222222" stroke-width="1.2" stroke-linecap="round"/>
+
+    <!-- 3 band nodes (2 solid + 1 hollow active ring matching Concept 2) -->
+    <circle cx="5.0" cy="4.5" r="1.2"/>
+    <circle cx="8.0" cy="8.3" r="1.2"/>
+    <circle cx="11.0" cy="4.3" r="1.45" fill="none" stroke="#222222" stroke-width="0.95"/>
+
+    <!-- Lower spectrum strip (4 integer-pixel-snapped 1x2 bars, symmetric around x=8) -->
+    <rect x="3"  y="11" width="1" height="2" rx="0.35"/>
+    <rect x="6"  y="11" width="1" height="2" rx="0.35"/>
+    <rect x="9"  y="11" width="1" height="2" rx="0.35"/>
+    <rect x="12" y="11" width="1" height="2" rx="0.35"/>
+  </g>
+</svg>

@@ -1,3 +1,5 @@
+<img src="data/icons/hicolor/scalable/apps/io.github.vbabiy.HardEQ.svg" width="96" align="right" alt="">
+
 # HardEQ
 
 The EQ in your hardware: edit the **Topping D90 III Discrete**'s built-in parametric EQ from Linux. It's a GTK4 / libadwaita window that
@@ -45,7 +47,7 @@ For an app-launcher entry, write `~/.local/share/applications/hardeq.desktop`:
 Type=Application
 Name=HardEQ
 Exec=/path/to/hardeq/rust/target/release/hardeq
-Icon=multimedia-equalizer
+Icon=/path/to/hardeq/data/icons/hicolor/scalable/apps/io.github.vbabiy.HardEQ.svg
 Categories=AudioVideo;Audio;
 StartupWMClass=io.github.vbabiy.HardEQ
 ```
