@@ -1,8 +1,8 @@
-<img src="data/icons/hicolor/scalable/apps/io.github.vbabiy.HardEQ.svg" width="96" align="right" alt="">
+<p align="center"><img src="data/icons/hicolor/scalable/apps/io.github.vbabiy.HardEQ.svg" width="128" alt="HardEQ logo"></p>
+<h1 align="center">HardEQ</h1>
+<p align="center"><b>The EQ in your hardware.</b></p>
 
-# HardEQ
-
-The EQ in your hardware: edit the **Topping D90 III Discrete**'s built-in parametric EQ from Linux. It's a GTK4 / libadwaita window that
+Edit the **Topping D90 III Discrete**'s built-in parametric EQ from Linux. It's a GTK4 / libadwaita window that
 writes to the DAC over `/dev/hidraw` as you drag, with no extra drivers. The EQ runs inside the DAC, so it
 applies to everything you play, at any volume, with no software DSP in the audio path.
 
