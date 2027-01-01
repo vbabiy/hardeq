@@ -2,7 +2,9 @@
 name = "topping-peq"
 version = "0.1.0"
 edition = "2024"
-description = "Topping D90 III Discrete PEQ editor (GTK4), same files as the Python version"
+description = "Parametric EQ editor for the Topping D90 III Discrete DAC (GTK4 / libadwaita)"
+license = "MIT"
+repository = "https://github.com/vbabiy/topping-peq-linux"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }

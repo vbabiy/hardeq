@@ -1,8 +1,7 @@
 # Topping D90 III Discrete PEQ protocol (fw 0.57, from Topping Tune 1.16 captures, 2026-12-22)
 
 Transport: HID interface 3 (Linux `/dev/hidrawN`), interrupt OUT ep 0x02 / IN ep 0x83, 16-byte reports.
-Capture: `captures/topping-session-085915.pcapng` (device address 40 before the flash, 43 after), marks in `captures/topping-marks.txt`,
-decode with `./topping_decode.py <pcap> <start-mark> <end-mark>`.
+Decoded from USB captures of Topping Tune 1.16 talking to the DAC, then checked by writing to the DAC from Linux.
 
 ## Frame
 
@@ -13,7 +12,7 @@ decode with `./topping_decode.py <pcap> <start-mark> <end-mark>`.
 - total/index: frame count and position for multi-frame transfers (`01 01` = single frame)
 - d0..d3: one 32-bit big-endian value (signed where noted)
 - c0 c1: `00 00` from the host, non-zero from the DAC: probably a CRC-16, not decoded yet (the DAC accepts zeros from the host)
-- The DAC echoes every host write with c0 c1 filled in. The app sends each write twice.
+- The DAC echoes every host write with c0 c1 filled in. Topping Tune sends each write twice.
 
 ## Live filter writes (applied at once; DeviceEQ does not need to be ON for writes to be accepted)
 
@@ -61,12 +60,12 @@ In L+R mode both left and right subs are written with the same values.
 - `12 04`: bit 0 = DeviceEQ (128 off, 129 on; Topping Tune tests `device_eq_status == 129`). Writes are accepted but inaudible while off.
 - `11 07`: sample rate in Hz. Topping Tune says "PEQ does not support the current sampling rate" at 768 kHz.
 - `12 01` = hw 0x106, `12 02` = fw 0x57, `11 12`, `11 13` = 4000, `11 16`: "high sampling rate auto mute" (0/1; Topping Tune 1.16 logs it as `Sa_hight_sample_auto_mute` and shows it as System Setting "High sampling rate mute"). Presumably mutes the output at rates the PEQ can't handle instead of playing without EQ.
-- PEQ rate limit: Topping Tune shows "PEQ does not support the current sampling rate" when `11 07` is above 192000 (its check is `rate < 192001`, from decompiling ToppingTune.exe 1.16). Rates it names: 44.1k to 768k PCM, 2.82 to 22.57 MHz DSD.
+- PEQ rate limit: Topping Tune shows "PEQ does not support the current sampling rate" when `11 07` is above 192000 (it accepts rates up to 192000). Rates it names: 44.1k to 768k PCM, 2.82 to 22.57 MHz DSD.
 
 ## Session
 
-After the DAC has been off or idle (seen 2026-12-23 after a night), it acknowledges no writes and ignores them until the host sends `11 01 = 1`. Topping Tune sends `11 01 = 1` then `11 20 = 1` on connect and no keep-alive afterwards. `Dac.send` reopens the session (status request) once when a write gets no echo, at most every 30 s.
+After the DAC has been off or idle (seen 2026-12-23 after a night), it acknowledges no writes and ignores them until the host sends `11 01 = 1`. Topping Tune sends `11 01 = 1` then `11 20 = 1` on connect and no keep-alive afterwards. This app reopens the session (status request) once when a write gets no echo, at most every 30 s.
 
 ## Applying an edit
 
-A band's new type/freq/gain/Q is stored but not heard until that band's enable sub (05/0a) is written again; the preamp likewise needs 9c 02/04. Topping's app re-sends the switch after every single edit. The GUI does the same; full uploads (`apply`, `flat`) write every switch anyway.
+A band's new type/freq/gain/Q is stored but not heard until that band's enable sub (05/0a) is written again; the preamp likewise needs 9c 02/04. Topping Tune re-sends the switch after every single edit. This app does the same; full uploads (`apply`, `flat`) write every switch anyway.
