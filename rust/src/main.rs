@@ -160,6 +160,10 @@ fn parse_autoeq_index(md: &str) -> Vec<AutoEq> {
             let l = l.strip_prefix("- [")?;
             let (name, rest) = l.split_once("](./")?;
             let (path, by) = rest.rsplit_once(") by ")?;
+            // AutoEQ publishes crinacle's EQ results but not his measurement CSVs: those downloads all 404
+            if path.starts_with("crinacle/") {
+                return None;
+            }
             Some(AutoEq { name: name.into(), path: path.into(), by: by.trim().into() })
         })
         .collect()
@@ -853,7 +857,9 @@ impl App {
             }
             s.fps.2
         };
-        pen.text(10.0, LEGEND_H + 20.0, &format!("{fps:.0} fps"), 12.0, (0.55, 0.9, 0.55), 0.8);
+        if std::env::var_os("TOPPING_PEQ_FPS").is_some() { // debug readout
+            pen.text(10.0, LEGEND_H + 20.0, &format!("{fps:.0} fps"), 12.0, (0.55, 0.9, 0.55), 0.8);
+        }
     }
 
     /// Grid labels, band fills, overlays, the EQ curve, dots, legend and readout: redrawn only when they change.
@@ -1195,7 +1201,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     if let Some(i) = prefs.get("src").and_then(|v| v.as_str()).and_then(|p| hp_names.iter().position(|n| n == p)) {
         hp_dd.set_selected(i as u32);
     }
-    let find = gtk::SearchEntry::builder().placeholder_text("Search AutoEQ (about 8,800 headphones)").build();
+    let find = gtk::SearchEntry::builder().placeholder_text("Search AutoEQ (about 6,800 measurements)").build();
     let found_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
     let find_status = gtk::Label::builder().css_classes(["dim-label", "caption"]).wrap(true).xalign(0.0).label("Measurements from AutoEQ (github.com/jaakkopasanen/AutoEq), the same data Topping Tune uses").build();
     let import = gtk::Button::builder().label("Import CSV…").tooltip_text("A frequency,dB measurement, e.g. a squig.link export").build();
@@ -1757,7 +1763,7 @@ mod tests {
 
     #[test]
     fn autoeq_index_and_preset_tags() {
-        let md = "# Index\n- [AFUL MagicOne (foam eartips)](./Jaytiss/in-ear/AFUL%20MagicOne%20(foam%20eartips)) by Jaytiss\n- [1MORE Aero](./HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero) by HypetheSonics on GRAS RA0045\n";
+        let md = "# Index\n- [AFUL MagicOne (foam eartips)](./Jaytiss/in-ear/AFUL%20MagicOne%20(foam%20eartips)) by Jaytiss\n- [1MORE Aero](./HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero) by HypetheSonics on GRAS RA0045\n- [Focal Clear Mg](./crinacle/GRAS%2043AG-7%20over-ear/Focal%20Clear%20Mg) by crinacle on GRAS 43AG-7\n";
         let r = parse_autoeq_index(md);
         assert_eq!(r.len(), 2);
         assert_eq!((r[0].name.as_str(), r[0].path.as_str(), r[0].by.as_str()), ("AFUL MagicOne (foam eartips)", "Jaytiss/in-ear/AFUL%20MagicOne%20(foam%20eartips)", "Jaytiss"));
