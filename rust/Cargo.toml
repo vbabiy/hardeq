@@ -1,10 +1,10 @@
 [package]
-name = "topping-peq"
+name = "hardeq"
 version = "0.1.0"
 edition = "2024"
 description = "Parametric EQ editor for the Topping D90 III Discrete DAC (GTK4 / libadwaita)"
 license = "MIT"
-repository = "https://github.com/vbabiy/topping-peq-linux"
+repository = "https://github.com/vbabiy/hardeq"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }

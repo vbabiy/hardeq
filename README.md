@@ -1,6 +1,6 @@
-# topping-peq-linux
+# HardEQ
 
-Edit the **Topping D90 III Discrete**'s built-in parametric EQ from Linux. It's a GTK4 / libadwaita window that
+The EQ in your hardware: edit the **Topping D90 III Discrete**'s built-in parametric EQ from Linux. It's a GTK4 / libadwaita window that
 writes to the DAC over `/dev/hidraw` as you drag, with no extra drivers. The EQ runs inside the DAC, so it
 applies to everything you play, at any volume, with no software DSP in the audio path.
 
@@ -37,19 +37,19 @@ Needs Rust, gtk4 and libadwaita (1.6+), plus PipeWire with `pw-record` and `pact
 sudo cp udev/70-topping.rules /etc/udev/rules.d/ && sudo udevadm control --reload
 
 cd rust && cargo build --release
-./target/release/topping-peq            # or: topping-peq path/to/ParametricEQ.txt
+./target/release/hardeq                 # or: hardeq path/to/ParametricEQ.txt
 ```
 
-For an app-launcher entry, write `~/.local/share/applications/topping-peq.desktop`:
+For an app-launcher entry, write `~/.local/share/applications/hardeq.desktop`:
 
 ```ini
 [Desktop Entry]
 Type=Application
-Name=Topping D90 PEQ
-Exec=/path/to/topping-peq-linux/rust/target/release/topping-peq
+Name=HardEQ
+Exec=/path/to/hardeq/rust/target/release/hardeq
 Icon=multimedia-equalizer
 Categories=AudioVideo;Audio;
-StartupWMClass=local.topping.peq.rs
+StartupWMClass=io.github.vbabiy.HardEQ
 ```
 
 Tests: `cd rust && cargo test`.
@@ -66,10 +66,10 @@ the captures and analysis.
 
 | What | Where |
 |---|---|
-| Current EQ | `~/.config/topping-peq/eq.txt` |
-| Presets | `~/.config/topping-peq/presets/` (the repo's `tunings/` are copied in on first run) |
-| Curves | `~/.local/share/topping-peq/curves/{headphones,targets}/{in-ear,over-ear,any}/*.csv`, any `frequency,dB` CSV |
-| HID log | `~/.local/state/topping-peq/hid.log` |
+| Current EQ | `~/.config/hardeq/eq.txt` |
+| Presets | `~/.config/hardeq/presets/` (the repo's `tunings/` are copied in on first run) |
+| Curves | `~/.local/share/hardeq/curves/{headphones,targets}/{in-ear,over-ear,any}/*.csv`, any `frequency,dB` CSV |
+| HID log | `~/.local/state/hardeq/hid.log` |
 
 ## Limits
 
@@ -78,8 +78,8 @@ the captures and analysis.
 - PEQ must be enabled on the DAC itself, or it accepts writes and ignores them: hold the front power button
   while switching the rear power switch on. The window's status line shows whether it's on.
 - The PEQ works up to 192 kHz (Topping Tune says the same). Both channels get the same filters.
-- Only the D90 III Discrete on firmware 0.57 has been tested. Other Topping DACs using the same protocol may work
-  but need their model added.
+- Only the D90 III Discrete on firmware 0.57 has been tested. Other Topping DACs that use the same protocol are
+  planned; if you have one, open an issue.
 
 ## License
 

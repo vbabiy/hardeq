@@ -13,9 +13,9 @@ const RIGHT: u8 = 0x06;
 pub type Key = (u8, u8);
 pub type Target = BTreeMap<Key, i64>;
 
-/// Append a line to ~/.local/state/topping-peq/hid.log (every frame sent, connects, errors).
+/// Append a line to ~/.local/state/hardeq/hid.log (every frame sent, connects, errors).
 pub fn log(line: &str) {
-    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/topping-peq/hid.log");
+    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/hardeq/hid.log");
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 << 20) {
         let _ = std::fs::rename(&path, path.with_extension("log.old")); // keep it bounded: one 5 MB generation
@@ -35,7 +35,7 @@ fn connection_id(path: &str) -> String {
 }
 
 fn sent_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/topping-peq/sent.json")
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/hardeq/sent.json")
 }
 
 /// What we last sent to this connection, if it's the one we saved (else empty: write everything).

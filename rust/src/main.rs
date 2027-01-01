@@ -1,4 +1,4 @@
-//! GTK4 window for the Topping D90 III Discrete PEQ (Rust port of ../topping_peq_gui.py, same files).
+//! HardEQ: GTK4 window for the built-in parametric EQ of the Topping D90 III Discrete.
 //! Drag band dots on the graph, turn knobs in the band strip; edits go to the DAC live, only changed values.
 //! Redraws follow the display's frame clock, so dragging and the live spectrum run at the screen's refresh rate.
 mod dac;
@@ -44,11 +44,11 @@ const LEGEND: [(&str, (f64, f64, f64), &str); 6] = [
 fn home(p: &str) -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(p)
 }
-fn save_path() -> PathBuf { home(".config/topping-peq/eq.txt") }
-fn prefs_path() -> PathBuf { home(".config/topping-peq/gui.json") }
-fn history_path() -> PathBuf { home(".config/topping-peq/history.json") }
-fn presets_dir() -> PathBuf { home(".config/topping-peq/presets") }
-fn curves_dir() -> PathBuf { home(".local/share/topping-peq/curves") }
+fn save_path() -> PathBuf { home(".config/hardeq/eq.txt") }
+fn prefs_path() -> PathBuf { home(".config/hardeq/gui.json") }
+fn history_path() -> PathBuf { home(".config/hardeq/history.json") }
+fn presets_dir() -> PathBuf { home(".config/hardeq/presets") }
+fn curves_dir() -> PathBuf { home(".local/share/hardeq/curves") }
 /// Curve names (CSV stems) in curves/<folder>, sorted, with "(none)" first.
 /// Curves live in <folder>/<type>/<name>.csv (type: in-ear, over-ear, any...) or loose in <folder>/ (type unknown).
 /// Returns (name, type, path); type is "" for loose files.
@@ -857,7 +857,7 @@ impl App {
             }
             s.fps.2
         };
-        if std::env::var_os("TOPPING_PEQ_FPS").is_some() { // debug readout
+        if std::env::var_os("HARDEQ_FPS").is_some() { // debug readout
             pen.text(10.0, LEGEND_H + 20.0, &format!("{fps:.0} fps"), 12.0, (0.55, 0.9, 0.55), 0.8);
         }
     }
@@ -1133,7 +1133,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     css.load_from_string(&rules);
     gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
-    let win = adw::ApplicationWindow::builder().application(gapp).title("Topping D90 PEQ").default_width(1400).default_height(1000).build();
+    let win = adw::ApplicationWindow::builder().application(gapp).title("HardEQ").default_width(1400).default_height(1000).build();
     // centre: your headphones, with the DAC's status under them
     let title = gtk::Label::builder().label("connecting…").css_classes(["caption", "dim-label"]).ellipsize(gtk::pango::EllipsizeMode::End).build();
     let centre = gtk::Box::builder().orientation(gtk::Orientation::Vertical).valign(gtk::Align::Center).build();
@@ -1363,7 +1363,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
             })
         };
         let index: Rc<RefCell<Vec<AutoEq>>> = Default::default();
-        let index_path = home(".local/share/topping-peq/autoeq-index.md");
+        let index_path = home(".local/share/hardeq/autoeq-index.md");
         {
             // the index (about 1 MB) is fetched on first open and again after a week
             let (index, status, find) = (index.clone(), find_status.clone(), find.clone());
@@ -1727,12 +1727,23 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     win.present();
 }
 
+/// The app was called topping-peq until 2027-01: move its folders once so presets, curves and history carry over.
+fn migrate_dirs() {
+    for base in [".config", ".local/share", ".local/state", ".cache"] {
+        let (old, new) = (home(&format!("{base}/topping-peq")), home(&format!("{base}/hardeq")));
+        if old.is_dir() && !new.exists() {
+            let _ = std::fs::rename(&old, &new);
+        }
+    }
+}
+
 fn main() -> glib::ExitCode {
+    migrate_dirs();
     let arg = std::env::args().nth(1).map(PathBuf::from);
     let src = arg.clone().unwrap_or_else(save_path);
     let (preamp, bands) = std::fs::read_to_string(&src).ok().and_then(|t| eq::parse(&t).ok()).unwrap_or_else(|| (0.0, (0..10).map(Band::default_for).collect()));
     let opened = arg.map(|p| format!("opened {}", p.file_name().unwrap_or_default().to_string_lossy()));
-    let gapp = adw::Application::builder().application_id("local.topping.peq.rs").build();
+    let gapp = adw::Application::builder().application_id("io.github.vbabiy.HardEQ").build();
     // one instance: a second launch activates this one (same app id over D-Bus); show the window it has
     gapp.connect_activate(move |a| match a.active_window() {
         Some(w) => w.present(),
