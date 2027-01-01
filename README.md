@@ -58,7 +58,7 @@ Tests: `cd rust && cargo test`.
 
 On stock Linux kernels, every EQ change makes the D90 III click. After each HID write the DAC sends a few bogus
 clock-feedback values, and Linux's `snd-usb-audio` follows them; Windows and macOS ignore them. The fix is
-[on its way upstream](https://lore.kernel.org/all/20270101-d90-feedback-v2-0-5a1b760113b1@gmail.com/); until it
+[on its way upstream](https://lore.kernel.org/all/20270101-d90-feedback-v2-0-72a424a36c8a@gmail.com/); until it
 lands, [snd-usb-d90-fix](https://github.com/vbabiy/snd-usb-d90-fix) has a DKMS package for 7.4 kernels, along with
 the captures and analysis.
 
