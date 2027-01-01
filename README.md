@@ -4,8 +4,6 @@ The EQ in your hardware: edit the **Topping D90 III Discrete**'s built-in parame
 writes to the DAC over `/dev/hidraw` as you drag, with no extra drivers. The EQ runs inside the DAC, so it
 applies to everything you play, at any volume, with no software DSP in the audio path.
 
-![Main window](docs/main.png)
-
 ![Dragging bands, hover-previewing presets and auto-fit](docs/demo.gif)
 
 The protocol was decoded from Topping Tune 1.16 on firmware 0.57; see [PROTOCOL.md](PROTOCOL.md).
