@@ -89,6 +89,32 @@ fn autoeq_type(path: &str) -> &'static str {
     ["in-ear", "over-ear", "earbud"].into_iter().find(|t| path.contains(t)).unwrap_or("")
 }
 
+/// One line under the Target menu: what the target sounds like and which measuring rig it's for.
+fn target_about(name: &str) -> String {
+    let n = name.to_lowercase();
+    let known: &[(&str, &str)] = &[
+        ("harman in-ear 2019 without bass", "Harman 2019 without its bass boost: flatter, leaner low end."),
+        ("harman in-ear 2019", "Harman's research target for IEMs, the one most listeners preferred in blind tests: warm bass shelf and a peak near 3 kHz."),
+        ("autoeq in-ear", "AutoEq's default in-ear target: Harman 2019 with a bit less bass and treble."),
+        ("oratory1990 in-ear", "oratory1990's Harman-based in-ear target, the one his EQ presets use."),
+        ("diffuse field iso", "Neutral reference: how a flat speaker sounds in a diffuse room. No bass boost, brighter than Harman."),
+        ("harman over-ear 2018", "Harman's research target for over-ears: bass shelf and a gentle treble roll-off."),
+        ("harman 2018 wo. bass", "Harman 2018 without its bass boost."),
+        ("flat", "A straight line. Auto-fit would flatten the measurement, which sounds thin and bright: for reference only."),
+        ("rtings", "The target Rtings scores headphones against."),
+        ("soundguys", "The target SoundGuys reviews against."),
+    ];
+    let about = known.iter().find(|(k, _)| n.contains(k)).map(|(_, a)| *a).unwrap_or("");
+    let rig = if n.contains("5128") || n.contains("jm-1 df") {
+        "Made for B&K 5128 measurements: on 711 measurements (most in-ear ones, including Super Review, Filk and Kazi) the treble comes out wrong."
+    } else if n.contains("711") {
+        "For 711 coupler measurements."
+    } else if n.contains("kb50") || n.contains("kemar") {
+        "For GRAS KEMAR measurements (KB50xx pinna)."
+    } else { "" };
+    [about, rig].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" ")
+}
+
 fn curve_dd(names: &[String]) -> gtk::DropDown {
     let dd = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
     dd.set_factory(Some(&short_factory(30)));
@@ -1204,6 +1230,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     let card = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).width_request(360).css_classes(["compare-card"]).halign(gtk::Align::End).valign(gtk::Align::Start).margin_top(LEGEND_H as i32 + 8).margin_end(16).build();
     card.append(&gtk::Label::builder().label("COMPARE CURVES").xalign(0.0).css_classes(["caption-heading", "dim-label"]).margin_top(12).margin_start(14).margin_end(14).build());
     let mut dds = vec![(hp_dd.clone(), "src", "headphones")];
+    let tgt_about = gtk::Label::builder().css_classes(["dim-label", "caption"]).wrap(true).max_width_chars(1).hexpand(true).xalign(0.0).margin_start(14).margin_end(14).build();
     for (key, folder, label) in [("tgt", "targets", "Target")] {
         // targets for the chosen headphones' type (in-ear / over-ear) plus "any"
         let hp_type = prefs.get("src").and_then(|v| v.as_str()).map(|n| curve_type("headphones", n)).unwrap_or_default();
@@ -1216,6 +1243,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
         field.append(&gtk::Label::builder().label(label).xalign(0.0).css_classes(["caption", "dim-label"]).build());
         field.append(&dd);
         card.append(&field);
+        card.append(&tgt_about);
         dds.push((dd, key, folder));
     }
     let fit_btn = gtk::Button::builder().label("Auto-fit").css_classes(["suggested-action"]).tooltip_text("Set the bands so your headphones + EQ follow the target, then fine-tune by hand").build();
@@ -1475,13 +1503,18 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     }
     let tgt_dd = dds[1].0.clone();
     for (dd, key, folder) in dds {
-        let (a, tgt_dd) = (app.clone(), tgt_dd.clone());
+        let (a, tgt_dd, tgt_about) = (app.clone(), tgt_dd.clone(), tgt_about.clone());
         let k = if key == "src" { 0 } else { 1 };
         let load = move |dd: &gtk::DropDown, save: bool| {
             let name = dd_text(dd);
             let curve = if name == NONE { None } else { curve_path(folder, &name).and_then(|p| Curve::read(&p)) };
             { let mut s = a.s.borrow_mut(); s.curves[k] = curve; s.curve_names[k] = name.clone(); }
             a.update_fit_btn();
+            if k == 1 {
+                let about = target_about(&name);
+                tgt_about.set_text(&about);
+                tgt_about.set_visible(!about.is_empty());
+            }
             if k == 0 && save {
                 // new headphones: offer only the targets made for their type
                 let names = curve_list("targets", &curve_type("headphones", &name));
@@ -1705,6 +1738,14 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_abouts() {
+        assert!(target_about("Harman in-ear 2019 without bass (711)").starts_with("Harman 2019 without"));
+        assert!(target_about("Harman in-ear 2019 (711)").ends_with("For 711 coupler measurements."));
+        assert!(target_about("IEM JM-1 DF (Tilt_ -0.9dB_Oct, B_ 2dB, T_ 2dB, 3kHz_ -2dB) Target").starts_with("Made for B&K 5128"));
+        assert_eq!(target_about("Something Else"), "");
+    }
 
     #[test]
     fn autoeq_types() {
