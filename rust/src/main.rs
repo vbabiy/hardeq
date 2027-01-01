@@ -258,6 +258,7 @@ struct Ui {
     win: adw::ApplicationWindow,
     title: gtk::Label, // status line under the headphones
     rate_warn: gtk::Label, // shown when the DAC plays faster than its PEQ handles
+    route_warn: gtk::Box,  // card over the graph when the default output isn't the DAC
     graph: gpu::Canvas,
     meter: gtk::DrawingArea,
     meter_text: gtk::Label,
@@ -587,9 +588,11 @@ impl App {
     /// Warn when PipeWire runs the DAC above PEQ_MAX_HZ: the DAC may then play without the EQ.
     /// shortcut: runs pactl on the UI thread every 2 s (a few ms); move to an async subprocess if it ever stutters.
     fn check_rate(&self) {
-        let rate = std::process::Command::new("pactl").args(["list", "short", "sinks"]).output().ok().and_then(|o| {
-            String::from_utf8_lossy(&o.stdout).lines().find(|l| l.contains("Topping") && l.contains("RUNNING")).and_then(sink_rate)
-        });
+        let sinks = std::process::Command::new("pactl").args(["list", "short", "sinks"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let rate = sinks.lines().find(|l| l.contains("Topping") && l.contains("RUNNING")).and_then(sink_rate);
+        // Only warn when the DAC is there but something else is the default output; "no DAC" is already in the status line.
+        let elsewhere = sinks.contains("Topping") && std::process::Command::new("pactl").arg("get-default-sink").output()
+            .is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).contains("Topping"));
         if rate != self.s.borrow().rate {
             self.s.borrow_mut().rate = rate;
             self.show_status();
@@ -602,6 +605,7 @@ impl App {
             }
             None => self.ui.rate_warn.set_visible(false),
         }
+        self.ui.route_warn.set_visible(elsewhere);
     }
 
     /// The link's status line, with its rate swapped for PipeWire's live one.
@@ -1091,7 +1095,9 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
               .pre-tag { font-size: 7.5pt; font-weight: 800; margin-bottom: 1px; }\n\
               .pre-val { font-size: 8pt; font-weight: 600; opacity: 0.75; }\n\
               .strip.off > box:first-child > button:first-child { filter: grayscale(1); opacity: 0.5; }\n\
-              .strip.selected { background: alpha(white, 0.10); box-shadow: inset 0 0 0 2px alpha(white, 0.35); }";
+              .strip.selected { background: alpha(white, 0.10); box-shadow: inset 0 0 0 2px alpha(white, 0.35); }\n\
+              .route-scrim { background: alpha(black, 0.7); }\n\
+              .route-card { background: #2b2b31; border-radius: 14px; border: 1px solid alpha(white, 0.10); box-shadow: 0 10px 36px alpha(black, 0.6); padding: 24px 32px; }";
     css.load_from_string(&rules);
     gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
@@ -1224,6 +1230,23 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
     expand.bind_property("active", &reveal, "can-target").build(); // a hidden crossfade revealer keeps its size: don't eat legend hovers
     let over = gtk::Overlay::builder().child(&graph).build();
     over.add_overlay(&reveal);
+    // dims the whole graph; the solid card sits in the middle
+    let route_warn = gtk::Box::builder().css_classes(["route-scrim"]).visible(false).build();
+    let route_card = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).halign(gtk::Align::Center).valign(gtk::Align::Center).hexpand(true)
+        .css_classes(["route-card"]).build();
+    route_warn.append(&route_card);
+    route_card.append(&gtk::Image::builder().icon_name("audio-speakers-symbolic").pixel_size(40).build());
+    route_card.append(&gtk::Label::builder().label("Sound isn't going to the DAC").css_classes(["title-2"]).build());
+    route_card.append(&gtk::Label::builder().label("Another device is the default output, so the EQ isn't heard.").build());
+    let use_dac = gtk::Button::builder().label("Use the D90").css_classes(["suggested-action", "pill"]).halign(gtk::Align::Center).margin_top(8).build();
+    use_dac.connect_clicked(|_| {
+        let sinks = std::process::Command::new("pactl").args(["list", "short", "sinks"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        if let Some(name) = sinks.lines().find(|l| l.contains("Topping")).and_then(|l| l.split('\t').nth(1)) {
+            let _ = std::process::Command::new("pactl").args(["set-default-sink", name]).status();
+        }
+    });
+    route_card.append(&use_dac);
+    over.add_overlay(&route_warn);
 
     // band strips
     let row = gtk::Box::builder().spacing(6).margin_top(8).margin_bottom(10).margin_start(10).margin_end(10).homogeneous(true).build();
@@ -1264,7 +1287,7 @@ fn build(gapp: &adw::Application, preamp: f64, bands: Vec<Band>, opened: Option<
                 .unwrap_or_else(|| ["Headphones (measured)", "With EQ", "Target"].map(String::from).to_vec()), curves: [None, None], curve_names: [NONE.into(), NONE.into()],
             max_boost: 0.0, note: Some(if hist.is_empty() { "opened".into() } else { opened.unwrap_or_default() }).filter(|n| !n.is_empty()), hist, pos, pending: None, restoring: false, cache: None, meter_text_at: None, layer: None, fps: (0, Instant::now(), 0.0), shown: vec![-120.0; spectrum::POINTS], fading: false, preview: None, dacs: vec![], model: None,
         }),
-        ui: Ui { win: win.clone(), title, rate_warn, graph: graph.clone(), meter: meter.clone(), meter_text, eq_on: eq_on.clone(), auto: auto.clone(), pre: pre.clone(), pre_btn, explain, strips, hist_list: hist_list.clone(), preset_list, preset_name: preset_name.clone(), presets_btn, fit_btn: fit_btn.clone(), fit_report, dac_dd: dac_dd.clone(), hp_dd: hp_dd.clone(), preset_all: preset_all.clone() },
+        ui: Ui { win: win.clone(), title, rate_warn, route_warn, graph: graph.clone(), meter: meter.clone(), meter_text, eq_on: eq_on.clone(), auto: auto.clone(), pre: pre.clone(), pre_btn, explain, strips, hist_list: hist_list.clone(), preset_list, preset_name: preset_name.clone(), presets_btn, fit_btn: fit_btn.clone(), fit_report, dac_dd: dac_dd.clone(), hp_dd: hp_dd.clone(), preset_all: preset_all.clone() },
         quiet: Cell::new(false),
         spec: spectrum::start(),
         link: tx,
